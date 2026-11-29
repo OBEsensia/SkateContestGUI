@@ -545,7 +545,34 @@ const quitLiveMode = async () => {
   }
 };
 
-const closeCompetition = () => {
+const clearSavedCompetitionState = () => {
+  isLive.value = false;
+  isVotingOpen.value = false;
+  currentCompetitorId.value = null;
+  competitionId.value = null;
+  competitionName.value = '';
+  competitionLogoUrl.value = null;
+  registeredSkaters.value = [];
+  categories.value = [];
+  pools.value = [];
+  liveLeaderboard.value = [];
+  selectedCategoryId.value = '';
+  selectedCompetitionId.value = '';
+  judgeNames.value = {};
+
+  localStorage.removeItem('comp_id');
+  localStorage.removeItem('comp_name');
+  localStorage.removeItem('comp_logo');
+  localStorage.removeItem('skaters');
+  localStorage.removeItem('leaderboard');
+  localStorage.removeItem('is_live');
+  localStorage.removeItem('is_voting_open');
+  localStorage.removeItem('max_runs');
+  localStorage.removeItem('judge_count');
+  localStorage.removeItem('judge_names');
+};
+
+const closeCompetition = async () => {
   if (confirm("Are you sure you want to close the current event and return to the main menu?")) {
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ action: "close_event" }));
@@ -558,28 +585,8 @@ const closeCompetition = () => {
       };
     }
 
-    isLive.value = false;
-    isVotingOpen.value = false;
-    currentCompetitorId.value = null;
-    competitionId.value = null;
-    competitionName.value = '';
-    competitionLogoUrl.value = null;
-    registeredSkaters.value = [];
-    categories.value = [];
-    pools.value = [];
-    liveLeaderboard.value = [];
-    selectedCategoryId.value = '';
-
-    localStorage.removeItem('comp_id');
-    localStorage.removeItem('comp_name');
-    localStorage.removeItem('comp_logo');
-    localStorage.removeItem('skaters');
-    localStorage.removeItem('leaderboard');
-    localStorage.removeItem('is_live');
-    localStorage.removeItem('is_voting_open');
-    localStorage.removeItem('max_runs');
-    localStorage.removeItem('judge_count');
-    localStorage.removeItem('judge_names'); judgeNames.value = {};
+    clearSavedCompetitionState();
+    await fetchExistingCompetitions();
   }
 };
 
@@ -809,6 +816,17 @@ const refreshLiveLeaderboard = async () => {
   } catch (error) { console.error(error); }
 };
 
+const fetchExistingCompetitions = async () => {
+  try {
+    const response = await fetch('/competitions/');
+    if (response.ok) {
+      existingCompetitions.value = await response.json();
+      return true;
+    }
+  } catch (error) { console.error(error); }
+  return false;
+};
+
 onMounted(async () => {
   document.body.style.backgroundColor = isDarkMode.value ? '#121212' : '#f5f5f5';
 
@@ -817,12 +835,13 @@ onMounted(async () => {
     await forceResetLiveState();
   }
 
-  if (isLive.value) startLiveEvent();
+  const loaded = await fetchExistingCompetitions();
+  if (loaded && competitionId.value && !existingCompetitions.value.some(c => c.id === competitionId.value)) {
+    console.warn("Saved competition ID not found in database, resetting state.");
+    clearSavedCompetitionState();
+  }
 
-  try {
-    const response = await fetch('/competitions/');
-    if (response.ok) existingCompetitions.value = await response.json();
-  } catch (error) { console.error(error); }
+  if (isLive.value && competitionId.value) startLiveEvent();
 
   if (competitionId.value) {
     await fetchCategories();
@@ -899,6 +918,7 @@ const createCompetition = async () => {
       await fetchLogo();
       await fetchRegisteredSkaters();
       await fetchCategories();
+      await fetchExistingCompetitions();
     }
   } catch (error) { console.error(error); }
 };

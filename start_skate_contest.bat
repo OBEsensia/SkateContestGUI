@@ -31,9 +31,8 @@ echo.
 echo [3/3] Starting the backend server...
 cd backend
 
-:: Wait 2 seconds to ensure the server starts, then open the browser
-timeout /t 2 /nobreak > nul
-start "" http://localhost:8000
+:: Schedule browser launch after Uvicorn begins listening
+start "" /b cmd /c "timeout /t 3 /nobreak > nul && start http://localhost:8000"
 
 :: Start Uvicorn.
 :: --host 0.0.0.0 is CRUCIAL: it allows incoming LAN connections!

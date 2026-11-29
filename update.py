@@ -92,11 +92,12 @@ def main() -> None:
         print("Frontend directory not found. Skipping UI build.")
 
     # Step 4: Install/Update Python Backend dependencies
-    if os.path.exists("backend"):
-        # Le "-e ." force pip à lire votre pyproject.toml et à installer les dépendances qui y sont listées
+    if os.path.exists("pyproject.toml"):
+        run_command("python -m pip install -e .", cwd=None)
+    elif os.path.exists(os.path.join("backend", "pyproject.toml")):
         run_command("python -m pip install -e .", cwd="backend")
     else:
-        print("Backend directory not found. Skipping pip install.")
+        print("pyproject.toml not found. Skipping pip install.")
 
     # Step 5: Check Database Schema and Backup if necessary
     if os.path.exists("backend"):

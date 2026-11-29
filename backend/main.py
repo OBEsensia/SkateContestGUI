@@ -62,8 +62,9 @@ mimetypes.add_type("text/css", ".css")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-UPLOAD_DIR = "uploads"
-LOGOS_DIR = os.path.join(UPLOAD_DIR, "logos")
+BASE_DIR: str = os.path.dirname(os.path.abspath(__file__))
+UPLOAD_DIR: str = os.path.join(BASE_DIR, "uploads")
+LOGOS_DIR: str = os.path.join(UPLOAD_DIR, "logos")
 os.makedirs(LOGOS_DIR, exist_ok=True)
 
 def setup_windows_firewall():
@@ -248,7 +249,8 @@ def upload_competitors_excel(
     if not file.filename or not file.filename.endswith('.xlsx'):
         raise HTTPException(status_code=400, detail="Invalid file format.")
 
-    temp_file_path = f"temp_{file.filename}"
+    safe_filename = os.path.basename(file.filename)
+    temp_file_path = os.path.join(BASE_DIR, f"temp_{safe_filename}")
     try:
         with open(temp_file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
@@ -486,7 +488,9 @@ def export_results(
         db_conn: sqlite3.Connection = Depends(get_db_connection)
 ) -> FileResponse:
     try:
-        file_path = f"export_competition_{competition_id}.xlsx"
+        file_path = os.path.join(
+            BASE_DIR, f"export_competition_{competition_id}.xlsx"
+        )
         export_phase_results_to_excel(db_conn, competition_id, file_path, score_mode)
         return FileResponse(
             path=file_path,
@@ -509,7 +513,9 @@ def export_ranking_pdf_endpoint(
         db_conn: sqlite3.Connection = Depends(get_db_connection)
 ) -> FileResponse:
     try:
-        file_path = f"ranking_{competition_id}_{category_id}_{phase}.pdf"
+        file_path = os.path.join(
+            BASE_DIR, f"ranking_{competition_id}_{category_id}_{phase}.pdf"
+        )
         export_ranking_pdf(db_conn, competition_id, category_id, phase, file_path, LOGOS_DIR, score_mode, cut_threshold)
         return FileResponse(
             path=file_path,
@@ -530,7 +536,9 @@ def export_startlist_pdf_endpoint(
         db_conn: sqlite3.Connection = Depends(get_db_connection)
 ) -> FileResponse:
     try:
-        file_path = f"startlist_{competition_id}_{category_id}_{phase}.pdf"
+        file_path = os.path.join(
+            BASE_DIR, f"startlist_{competition_id}_{category_id}_{phase}.pdf"
+        )
         export_startlist_pdf(db_conn, competition_id, category_id, phase, file_path, LOGOS_DIR)
         return FileResponse(
             path=file_path,
@@ -865,6 +873,6 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.error(f"Error in WebSocket loop: {error}")
 
 
-STATIC_DIR = "static"
+STATIC_DIR = os.path.join(BASE_DIR, "static")
 if os.path.exists(STATIC_DIR) and os.path.isdir(STATIC_DIR):
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
