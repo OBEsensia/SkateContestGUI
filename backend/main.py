@@ -1,6 +1,7 @@
 import logging
 import json
 import os
+import re
 import shutil
 import sqlite3
 import glob
@@ -49,6 +50,7 @@ from competition_manager import (
     export_ranking_pdf,
     export_startlist_pdf,
     CompetitorRegistration,
+    ExcelImportResult,
     PoolCreateData,
     get_individual_scores,
     update_run_scores
@@ -62,8 +64,9 @@ mimetypes.add_type("text/css", ".css")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-UPLOAD_DIR = "uploads"
-LOGOS_DIR = os.path.join(UPLOAD_DIR, "logos")
+BASE_DIR: str = os.path.dirname(os.path.abspath(__file__))
+UPLOAD_DIR: str = os.path.join(BASE_DIR, "uploads")
+LOGOS_DIR: str = os.path.join(UPLOAD_DIR, "logos")
 os.makedirs(LOGOS_DIR, exist_ok=True)
 
 def setup_windows_firewall():
@@ -245,20 +248,26 @@ def upload_competitors_excel(
         file: UploadFile = File(...),
         db_conn: sqlite3.Connection = Depends(get_db_connection)
 ) -> Dict[str, int]:
-    if not file.filename or not file.filename.endswith('.xlsx'):
+    if not file.filename or not file.filename.lower().endswith(".xlsx"):
         raise HTTPException(status_code=400, detail="Invalid file format.")
 
-    temp_file_path = f"temp_{file.filename}"
+    safe_filename = os.path.basename(file.filename)
+    temp_file_path = os.path.join(BASE_DIR, f"temp_{safe_filename}")
     try:
         with open(temp_file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
-        imported_count = import_competitors_from_excel(
+        result: ExcelImportResult = import_competitors_from_excel(
             db_conn,
             file_path=temp_file_path,
             competition_id=competition_id
         )
-        return {"imported_count": imported_count}
+        return {
+            "imported_count": result.imported_count,
+            "skipped_cancelled": result.skipped_cancelled,
+            "skipped_duplicates": result.skipped_duplicates,
+            "categories_detected": result.categories_detected
+        }
     except KeyError as error:
         raise HTTPException(status_code=400, detail=str(error))
     except ValueError as error:
@@ -486,7 +495,9 @@ def export_results(
         db_conn: sqlite3.Connection = Depends(get_db_connection)
 ) -> FileResponse:
     try:
-        file_path = f"export_competition_{competition_id}.xlsx"
+        file_path = os.path.join(
+            BASE_DIR, f"export_competition_{competition_id}.xlsx"
+        )
         export_phase_results_to_excel(db_conn, competition_id, file_path, score_mode)
         return FileResponse(
             path=file_path,
@@ -509,7 +520,9 @@ def export_ranking_pdf_endpoint(
         db_conn: sqlite3.Connection = Depends(get_db_connection)
 ) -> FileResponse:
     try:
-        file_path = f"ranking_{competition_id}_{category_id}_{phase}.pdf"
+        file_path = os.path.join(
+            BASE_DIR, f"ranking_{competition_id}_{category_id}_{phase}.pdf"
+        )
         export_ranking_pdf(db_conn, competition_id, category_id, phase, file_path, LOGOS_DIR, score_mode, cut_threshold)
         return FileResponse(
             path=file_path,
@@ -521,6 +534,17 @@ def export_ranking_pdf_endpoint(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+def _sanitize_filename_part(value: str) -> str:
+    """Sanitize a string for safe inclusion in a downloaded filename."""
+    cleaned = "".join(
+        ch for ch in value if ord(ch) <= 0xFFFF and ord(ch) >= 32
+    )
+    cleaned = re.sub(r"\s*-\s*", "-", cleaned.strip())
+    cleaned = re.sub(r'[<>:"/\\|?*]+', "_", cleaned)
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    return re.sub(r"_+", "_", cleaned).strip("_")
+
+
 # Génération du PDF des Ordres de Passage (A4)
 @app.get("/competitions/{competition_id}/categories/{category_id}/export-startlist-pdf/")
 def export_startlist_pdf_endpoint(
@@ -530,11 +554,27 @@ def export_startlist_pdf_endpoint(
         db_conn: sqlite3.Connection = Depends(get_db_connection)
 ) -> FileResponse:
     try:
-        file_path = f"startlist_{competition_id}_{category_id}_{phase}.pdf"
+        file_path = os.path.join(
+            BASE_DIR, f"startlist_{competition_id}_{category_id}_{phase}.pdf"
+        )
         export_startlist_pdf(db_conn, competition_id, category_id, phase, file_path, LOGOS_DIR)
+
+        cursor = db_conn.cursor()
+        cursor.execute("SELECT name FROM category WHERE id = ?", (category_id,))
+        cat_row = cursor.fetchone()
+        safe_category = (
+            _sanitize_filename_part(cat_row[0]) if cat_row and cat_row[0] else ""
+        )
+        safe_phase = _sanitize_filename_part(phase) or phase
+        download_name = (
+            f"StartList_{safe_category}_{safe_phase}.pdf"
+            if safe_category
+            else f"StartList_{safe_phase}.pdf"
+        )
+
         return FileResponse(
             path=file_path,
-            filename=f"StartList_{phase}.pdf",
+            filename=download_name,
             media_type="application/pdf"
         )
     except Exception as error:
@@ -865,6 +905,6 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.error(f"Error in WebSocket loop: {error}")
 
 
-STATIC_DIR = "static"
+STATIC_DIR = os.path.join(BASE_DIR, "static")
 if os.path.exists(STATIC_DIR) and os.path.isdir(STATIC_DIR):
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")

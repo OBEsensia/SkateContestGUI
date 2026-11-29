@@ -13,8 +13,12 @@ dependencies = [
     "uvicorn[standard]>=0.23.2",
     "python-multipart>=0.0.6",
     "openpyxl>=3.1.2",
+    "fpdf2>=2.7.0",
     "qrcode[pil]"
 ]
+
+[tool.setuptools]
+packages = []
 
 [tool.black]
 line-length = 79

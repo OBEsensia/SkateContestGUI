@@ -1,10 +1,13 @@
+import glob
 import logging
-import sqlite3
 import math
 import os
-import glob
+import re
+import sqlite3
+import unicodedata
 from dataclasses import dataclass
-from typing import Optional, Dict, List, Any
+from typing import Any, Dict, List, Optional, Tuple
+
 import openpyxl
 from openpyxl.styles import Font, PatternFill
 
@@ -15,6 +18,76 @@ except ImportError:
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+CANCELLED_STATUS_KEYWORDS: Tuple[str, ...] = (
+    "annul",
+    "cancel",
+    "rembours",
+    "refund",
+    "refus",
+    "invalid",
+)
+
+GIRLS_TOKENS = frozenset(
+    {
+        "fille",
+        "filles",
+        "girl",
+        "girls",
+        "femme",
+        "femmes",
+        "female",
+        "woman",
+        "women",
+        "f",
+    }
+)
+
+BOYS_TOKENS = frozenset(
+    {
+        "garçon",
+        "garçons",
+        "garcon",
+        "garcons",
+        "boy",
+        "boys",
+        "homme",
+        "hommes",
+        "male",
+        "man",
+        "men",
+        "m",
+        "h",
+    }
+)
+
+UNICODE_FONT_CANDIDATES: Tuple[Tuple[str, str, str], ...] = (
+    (
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/ariali.ttf",
+    ),
+    (
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/segoeuii.ttf",
+    ),
+    (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+    ),
+    (
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+    ),
+    (
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+    ),
+)
 
 
 @dataclass
@@ -39,6 +112,16 @@ class PoolCreateData:
     category_id: int
     phase: str
     name: str
+
+
+@dataclass
+class ExcelImportResult:
+    """Summary counters for an Excel competitor import."""
+
+    imported_count: int
+    skipped_cancelled: int = 0
+    skipped_duplicates: int = 0
+    categories_detected: int = 0
 
 
 def create_competition(db_connection: sqlite3.Connection, competition_name: str, date_str: str) -> int:
@@ -77,56 +160,221 @@ def register_competitor_manually(db_connection: sqlite3.Connection, registration
             f"Could not register competitor. {registration.first_name} {registration.last_name} might already exist.")
 
 
-def _find_column_index(headers: Dict[int, str], possible_names: List[str]) -> Optional[int]:
-    for col_idx, header_val in headers.items():
-        if header_val.strip().lower() in possible_names: return col_idx
+def _strip_emojis(value: str) -> str:
+    """Remove emojis and unsupported symbol characters from text."""
+    kept_chars = []
+    for ch in value:
+        code = ord(ch)
+        if code > 0xFFFF or 0xFE00 <= code <= 0xFE0F or code == 0x200D:
+            continue
+        if unicodedata.category(ch) in ("So", "Cs"):
+            continue
+        kept_chars.append(ch)
+    return " ".join("".join(kept_chars).split())
+
+
+def _normalize_gender(raw_gender: str) -> str:
+    """Normalize a gender label into 'Boys', 'Girls', or cleaned text."""
+    cleaned = _strip_emojis(raw_gender)
+    if not cleaned:
+        return ""
+    tokens = [
+        tok for tok in re.split(r"[\s/\-_]+", cleaned.lower()) if tok
+    ]
+    if any(tok in GIRLS_TOKENS for tok in tokens):
+        return "Girls"
+    if any(tok in BOYS_TOKENS for tok in tokens):
+        return "Boys"
+    return cleaned
+
+
+def _category_already_has_gender(category: str, gender: str) -> bool:
+    """Check whether the category label already includes the gender."""
+    tokens = {
+        tok for tok in re.split(r"[\s/\-_]+", category.lower()) if tok
+    }
+    if gender == "Girls":
+        return bool(tokens & GIRLS_TOKENS)
+    if gender == "Boys":
+        return bool(tokens & BOYS_TOKENS)
+    return gender.lower() in tokens
+
+
+def _build_category_name(
+    raw_category: str, raw_gender: Optional[str] = None
+) -> str:
+    """Combine age category and optional gender, preserving age label."""
+    category = _strip_emojis(raw_category) or "Open"
+    if not raw_gender:
+        return category
+    gender = _normalize_gender(raw_gender)
+    if not gender:
+        return category
+    if _category_already_has_gender(category, gender):
+        return category
+    return f"{category} - {gender}"
+
+
+def _find_column_index(
+    headers: Dict[int, str],
+    possible_names: List[str],
+    exclude_terms: Optional[List[str]] = None,
+    prefer_terms: Optional[List[str]] = None,
+) -> Optional[int]:
+    """Find the best matching column index for a header specification."""
+    excludes = [term.lower() for term in (exclude_terms or [])]
+    prefers = [term.lower() for term in (prefer_terms or [])]
+
+    filtered: List[Tuple[int, str]] = []
     for col_idx, header_val in headers.items():
         clean_header = header_val.strip().lower()
-        for name in possible_names:
-            if name == "nom" and ("pre" in clean_header or "pré" in clean_header): continue
-            if name in clean_header: return col_idx
+        if any(term in clean_header for term in excludes):
+            continue
+        filtered.append((col_idx, clean_header))
+
+    preferred_cols = [
+        item for item in filtered
+        if any(term in item[1] for term in prefers)
+    ]
+    other_cols = [
+        item for item in filtered if item not in preferred_cols
+    ]
+    search_groups = [preferred_cols, other_cols] if prefers else [filtered]
+
+    for group in search_groups:
+        for col_idx, clean_header in group:
+            if clean_header in possible_names:
+                return col_idx
+        for col_idx, clean_header in group:
+            for name in possible_names:
+                if name == "nom" and (
+                    "pre" in clean_header or "pré" in clean_header
+                ):
+                    continue
+                if name in clean_header:
+                    return col_idx
     return None
 
 
-def import_competitors_from_excel(db_connection: sqlite3.Connection, file_path: str, competition_id: int) -> int:
+def import_competitors_from_excel(
+    db_connection: sqlite3.Connection, file_path: str, competition_id: int
+) -> ExcelImportResult:
+    """Import competitors from an Excel sheet with 1 or 2 category cols."""
     try:
-        workbook = openpyxl.load_workbook(file_path)
+        workbook = openpyxl.load_workbook(file_path, data_only=True)
         sheet = workbook.active
     except Exception:
         raise ValueError("Invalid Excel document.")
 
     headers: Dict[int, str] = {}
     for col_idx, cell in enumerate(sheet[1], start=1):
-        if cell.value: headers[col_idx] = str(cell.value)
+        if cell.value:
+            headers[col_idx] = str(cell.value)
 
-    first_name_idx = _find_column_index(headers, ["first", "prenom", "prénom", "name"])
-    last_name_idx = _find_column_index(headers, ["last", "nom", "family"])
+    name_excludes = ["payeur", "payer", "tarif", "billet", "code"]
+    name_prefers = ["participant", "skater", "rider"]
+
+    first_name_idx = _find_column_index(
+        headers,
+        ["first", "prenom", "prénom", "name"],
+        exclude_terms=name_excludes,
+        prefer_terms=name_prefers,
+    )
+    last_name_idx = _find_column_index(
+        headers,
+        ["last", "nom", "family"],
+        exclude_terms=name_excludes,
+        prefer_terms=name_prefers,
+    )
     category_idx = _find_column_index(headers, ["cat", "division"])
+    gender_idx = _find_column_index(
+        headers, ["genre", "gender", "sexe", "sex"]
+    )
     nationality_idx = _find_column_index(headers, ["nat", "country", "pays"])
+    status_idx = _find_column_index(headers, ["statut", "status"])
 
     if not first_name_idx or not last_name_idx:
-        raise KeyError("Could not find required 'First Name' and 'Last Name' columns.")
+        raise KeyError(
+            "Could not find required 'First Name' and 'Last Name' columns."
+        )
 
     imported_count = 0
+    skipped_cancelled = 0
+    skipped_duplicates = 0
+    categories_seen = set()
+
     for row_index in range(2, sheet.max_row + 1):
-        first_name = sheet.cell(row=row_index, column=first_name_idx).value
-        last_name = sheet.cell(row=row_index, column=last_name_idx).value
-        if not first_name or not last_name: continue
+        if status_idx:
+            status_val = sheet.cell(row=row_index, column=status_idx).value
+            if status_val:
+                status_text = str(status_val).strip().lower()
+                if any(kw in status_text for kw in CANCELLED_STATUS_KEYWORDS):
+                    skipped_cancelled += 1
+                    continue
 
-        category_val = str(sheet.cell(row=row_index, column=category_idx).value).strip() if category_idx and sheet.cell(
-            row=row_index, column=category_idx).value else "Open Boy"
-        nationality_val = str(
-            sheet.cell(row=row_index, column=nationality_idx).value).strip() if nationality_idx and sheet.cell(
-            row=row_index, column=nationality_idx).value else "FRA"
+        raw_first = sheet.cell(row=row_index, column=first_name_idx).value
+        raw_last = sheet.cell(row=row_index, column=last_name_idx).value
+        if not raw_first or not raw_last:
+            continue
 
-        reg = CompetitorRegistration(competition_id, str(first_name).strip(), str(last_name).strip(), category_val,
-                                     nationality_val.upper())
+        first_name = _strip_emojis(str(raw_first))
+        last_name = _strip_emojis(str(raw_last))
+        if not first_name or not last_name:
+            continue
+
+        raw_cat_cell = (
+            sheet.cell(row=row_index, column=category_idx).value
+            if category_idx
+            else None
+        )
+        raw_gender_cell = (
+            sheet.cell(row=row_index, column=gender_idx).value
+            if gender_idx
+            else None
+        )
+
+        raw_gender = (
+            str(raw_gender_cell).strip() if raw_gender_cell else None
+        )
+        if raw_cat_cell:
+            raw_category = str(raw_cat_cell).strip()
+        elif raw_gender:
+            raw_category = "Open"
+        else:
+            raw_category = "Open Boy"
+
+        category_val = _build_category_name(raw_category, raw_gender)
+
+        raw_nat_cell = (
+            sheet.cell(row=row_index, column=nationality_idx).value
+            if nationality_idx
+            else None
+        )
+        nationality_clean = (
+            _strip_emojis(str(raw_nat_cell)) if raw_nat_cell else ""
+        )
+        nationality_val = (nationality_clean or "FRA").upper()
+
+        reg = CompetitorRegistration(
+            competition_id,
+            first_name,
+            last_name,
+            category_val,
+            nationality_val,
+        )
         try:
             register_competitor_manually(db_connection, reg)
             imported_count += 1
+            categories_seen.add(category_val)
         except ValueError:
-            pass
-    return imported_count
+            skipped_duplicates += 1
+
+    return ExcelImportResult(
+        imported_count=imported_count,
+        skipped_cancelled=skipped_cancelled,
+        skipped_duplicates=skipped_duplicates,
+        categories_detected=len(categories_seen),
+    )
 
 
 def create_pool(db_connection: sqlite3.Connection, pool_data: PoolCreateData) -> int:
@@ -561,44 +809,105 @@ def get_global_ranking(db_connection: sqlite3.Connection, competition_id: int, c
     return ranking
 
 
+def _find_unicode_font_paths() -> Optional[Dict[str, str]]:
+    """Locate a cross-platform Unicode TrueType font family."""
+    for regular, bold, italic in UNICODE_FONT_CANDIDATES:
+        if all(os.path.exists(path) for path in (regular, bold, italic)):
+            return {"": regular, "B": bold, "I": italic}
+    return None
+
+
 if FPDF:
     class SkateContestPDF(FPDF):
-        def __init__(self, comp_name: str, logo_path: Optional[str], title: str):
-            super().__init__(orientation="P", unit="mm", format="A4")
-            self.comp_name = comp_name
-            self.logo_path = logo_path
-            self.doc_title = title
+        """A4 PDF generator with Unicode font support and logo header."""
 
-        def header(self):
-            # Position Y de base si aucun logo n'est présent
+        def __init__(
+            self, comp_name: str, logo_path: Optional[str], title: str
+        ) -> None:
+            super().__init__(orientation="P", unit="mm", format="A4")
+            font_paths = _find_unicode_font_paths()
+            if font_paths:
+                for style, font_path in font_paths.items():
+                    self.add_font("AppSans", style, font_path)
+                self.font_family_name = "AppSans"
+                self.is_unicode_font = True
+            else:
+                self.font_family_name = "helvetica"
+                self.is_unicode_font = False
+                logger.warning(
+                    "No Unicode TTF font found; falling back to helvetica."
+                )
+
+            self.comp_name = self.sanitize_text(comp_name)
+            self.logo_path = logo_path
+            self.doc_title = self.sanitize_text(title)
+
+        def sanitize_text(self, value: Any) -> str:
+            """Clean text so PDF rendering never fails on emojis/symbols."""
+            if value is None:
+                return ""
+            cleaned = _strip_emojis(str(value))
+            if self.is_unicode_font:
+                return cleaned
+            return (
+                unicodedata.normalize("NFKD", cleaned)
+                .encode("latin-1", "ignore")
+                .decode("latin-1")
+            )
+
+        def header(self) -> None:
             start_y = 15
 
             if self.logo_path and os.path.exists(self.logo_path):
                 try:
-                    # Le logo commence à y=8 avec une hauteur de 20 (descend jusqu'à y=28)
                     self.image(self.logo_path, x=10, y=8, h=20)
-                    # On repousse le texte sous le logo (28 + 4mm de marge)
                     start_y = 32
-                except Exception as e:
-                    logger.error(f"Could not load logo for PDF: {e}")
+                except Exception as error:
+                    logger.error(f"Could not load logo for PDF: {error}")
 
             self.set_y(start_y)
-            self.set_font("helvetica", "B", 16)
-            self.cell(w=0, h=8, text=self.comp_name, align="C", new_x="LMARGIN", new_y="NEXT")
+            self.set_font(self.font_family_name, "B", 16)
+            self.cell(
+                w=0,
+                h=8,
+                text=self.comp_name,
+                align="C",
+                new_x="LMARGIN",
+                new_y="NEXT",
+            )
 
-            self.set_font("helvetica", "B", 12)
-            self.cell(w=0, h=8, text=self.doc_title, align="C", new_x="LMARGIN", new_y="NEXT")
+            self.set_font(self.font_family_name, "B", 12)
+            self.cell(
+                w=0,
+                h=8,
+                text=self.doc_title,
+                align="C",
+                new_x="LMARGIN",
+                new_y="NEXT",
+            )
             self.ln(10)
 
-        def footer(self):
+        def footer(self) -> None:
             self.set_y(-15)
-            self.set_font("helvetica", "I", 8)
-            self.cell(w=0, h=10, text=f"Page {self.page_no()}/{{nb}}", align="C")
+            self.set_font(self.font_family_name, "I", 8)
+            self.cell(
+                w=0, h=10, text=f"Page {self.page_no()}/{{nb}}", align="C"
+            )
 
 
-def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, category_id: int, phase: str,
-                       file_path: str, logo_dir: str, score_mode: str = "all", cut_threshold: int = 0) -> None:
-    if not FPDF: raise RuntimeError("fpdf2 is not installed.")
+def export_ranking_pdf(
+    db_connection: sqlite3.Connection,
+    competition_id: int,
+    category_id: int,
+    phase: str,
+    file_path: str,
+    logo_dir: str,
+    score_mode: str = "all",
+    cut_threshold: int = 0,
+) -> None:
+    """Export a phase ranking table to an A4 PDF document."""
+    if not FPDF:
+        raise RuntimeError("fpdf2 is not installed.")
 
     cursor = db_connection.cursor()
     cursor.execute("SELECT name FROM competition WHERE id=?", (competition_id,))
@@ -608,9 +917,12 @@ def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, c
 
     logo_path = None
     files = glob.glob(os.path.join(logo_dir, f"comp_{competition_id}_logo.*"))
-    if files: logo_path = files[0]
+    if files:
+        logo_path = files[0]
 
-    ranking = get_phase_ranking(db_connection, competition_id, category_id, phase)
+    ranking = get_phase_ranking(
+        db_connection, competition_id, category_id, phase
+    )
 
     max_run = 0
     for r in ranking:
@@ -622,12 +934,13 @@ def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, c
     pdf = SkateContestPDF(comp_name, logo_path, title)
     pdf.alias_nb_pages()
     pdf.add_page()
-    pdf.set_font("helvetica", size=10)
+    pdf.set_font(pdf.font_family_name, size=10)
 
-    # Calcul du nombre de colonnes pour fusionner la ligne de Cut proprement
     cols = 3
-    if score_mode in ["all", "runs_only"]: cols += max_run
-    if score_mode in ["all", "best_only"]: cols += 1
+    if score_mode in ["all", "runs_only"]:
+        cols += max_run
+    if score_mode in ["all", "best_only"]:
+        cols += 1
 
     with pdf.table(text_align="CENTER") as table:
         row = table.row()
@@ -635,7 +948,6 @@ def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, c
         row.cell("Skater", align="LEFT")
         row.cell("Nat.")
 
-        # --- HEADER DYNAMIQUE ---
         if score_mode in ["all", "runs_only"]:
             for i in range(max_run):
                 row.cell(f"Run {i + 1}")
@@ -647,10 +959,12 @@ def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, c
             current_idx += 1
             row = table.row()
             row.cell(str(r["rank"]))
-            row.cell(f"{r['first_name']} {r['last_name']}", align="LEFT")
-            row.cell(r["nationality"])
+            skater_label = pdf.sanitize_text(
+                f"{r['first_name']} {r['last_name']}"
+            )
+            row.cell(skater_label, align="LEFT")
+            row.cell(pdf.sanitize_text(r["nationality"]))
 
-            # --- DATA DYNAMIQUE ---
             if score_mode in ["all", "runs_only"]:
                 for i in range(max_run):
                     score = r["run_scores"].get(i + 1, "")
@@ -665,17 +979,28 @@ def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, c
                 best = r["best_score"]
                 row.cell("DNS" if best < 0 else f"{best:.2f}")
 
-            # INSERTION DE LA LIGNE DE CUT (PDF)
             if cut_threshold > 0 and current_idx == cut_threshold:
                 cut_row = table.row()
-                cut_row.cell(f"--- QUALIFICATION CUT (TOP {cut_threshold}) ---", colspan=cols, align="CENTER")
+                cut_row.cell(
+                    f"--- QUALIFICATION CUT (TOP {cut_threshold}) ---",
+                    colspan=cols,
+                    align="CENTER",
+                )
 
     pdf.output(file_path)
 
 
-def export_startlist_pdf(db_connection: sqlite3.Connection, competition_id: int, category_id: int, phase: str,
-                         file_path: str, logo_dir: str) -> None:
-    if not FPDF: raise RuntimeError("fpdf2 is not installed.")
+def export_startlist_pdf(
+    db_connection: sqlite3.Connection,
+    competition_id: int,
+    category_id: int,
+    phase: str,
+    file_path: str,
+    logo_dir: str,
+) -> None:
+    """Export category start list pools to an A4 PDF document."""
+    if not FPDF:
+        raise RuntimeError("fpdf2 is not installed.")
 
     cursor = db_connection.cursor()
     cursor.execute("SELECT name FROM competition WHERE id=?", (competition_id,))
@@ -685,9 +1010,12 @@ def export_startlist_pdf(db_connection: sqlite3.Connection, competition_id: int,
 
     logo_path = None
     files = glob.glob(os.path.join(logo_dir, f"comp_{competition_id}_logo.*"))
-    if files: logo_path = files[0]
+    if files:
+        logo_path = files[0]
 
-    pools = get_pools_with_competitors(db_connection, competition_id, category_id, phase)
+    pools = get_pools_with_competitors(
+        db_connection, competition_id, category_id, phase
+    )
 
     title = f"START LIST - {phase.upper()} - {cat_name.upper()}"
     pdf = SkateContestPDF(comp_name, logo_path, title)
@@ -695,9 +1023,15 @@ def export_startlist_pdf(db_connection: sqlite3.Connection, competition_id: int,
     pdf.add_page()
 
     for pool in pools:
-        pdf.set_font("helvetica", "B", 12)
-        pdf.cell(w=0, h=10, text=pool["name"], new_x="LMARGIN", new_y="NEXT")
-        pdf.set_font("helvetica", size=10)
+        pdf.set_font(pdf.font_family_name, "B", 12)
+        pdf.cell(
+            w=0,
+            h=10,
+            text=pdf.sanitize_text(pool["name"]),
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
+        pdf.set_font(pdf.font_family_name, size=10)
 
         with pdf.table(text_align="CENTER") as table:
             row = table.row()
@@ -708,8 +1042,11 @@ def export_startlist_pdf(db_connection: sqlite3.Connection, competition_id: int,
             for skater in pool["competitors"]:
                 row = table.row()
                 row.cell(str(skater["start_order"]))
-                row.cell(f"{skater['first_name']} {skater['last_name']}", align="LEFT")
-                row.cell(skater["nationality"])
+                skater_label = pdf.sanitize_text(
+                    f"{skater['first_name']} {skater['last_name']}"
+                )
+                row.cell(skater_label, align="LEFT")
+                row.cell(pdf.sanitize_text(skater["nationality"]))
         pdf.ln(5)
 
     pdf.output(file_path)
