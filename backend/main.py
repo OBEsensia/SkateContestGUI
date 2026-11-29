@@ -50,6 +50,7 @@ from competition_manager import (
     export_ranking_pdf,
     export_startlist_pdf,
     CompetitorRegistration,
+    ExcelImportResult,
     PoolCreateData,
     get_individual_scores,
     update_run_scores
@@ -247,7 +248,7 @@ def upload_competitors_excel(
         file: UploadFile = File(...),
         db_conn: sqlite3.Connection = Depends(get_db_connection)
 ) -> Dict[str, int]:
-    if not file.filename or not file.filename.endswith('.xlsx'):
+    if not file.filename or not file.filename.lower().endswith(".xlsx"):
         raise HTTPException(status_code=400, detail="Invalid file format.")
 
     safe_filename = os.path.basename(file.filename)
@@ -256,12 +257,17 @@ def upload_competitors_excel(
         with open(temp_file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
-        imported_count = import_competitors_from_excel(
+        result: ExcelImportResult = import_competitors_from_excel(
             db_conn,
             file_path=temp_file_path,
             competition_id=competition_id
         )
-        return {"imported_count": imported_count}
+        return {
+            "imported_count": result.imported_count,
+            "skipped_cancelled": result.skipped_cancelled,
+            "skipped_duplicates": result.skipped_duplicates,
+            "categories_detected": result.categories_detected
+        }
     except KeyError as error:
         raise HTTPException(status_code=400, detail=str(error))
     except ValueError as error:

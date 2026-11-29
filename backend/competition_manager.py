@@ -2,6 +2,7 @@ import glob
 import logging
 import math
 import os
+import re
 import sqlite3
 import unicodedata
 from dataclasses import dataclass
@@ -17,6 +18,48 @@ except ImportError:
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+CANCELLED_STATUS_KEYWORDS: Tuple[str, ...] = (
+    "annul",
+    "cancel",
+    "rembours",
+    "refund",
+    "refus",
+    "invalid",
+)
+
+GIRLS_TOKENS = frozenset(
+    {
+        "fille",
+        "filles",
+        "girl",
+        "girls",
+        "femme",
+        "femmes",
+        "female",
+        "woman",
+        "women",
+        "f",
+    }
+)
+
+BOYS_TOKENS = frozenset(
+    {
+        "garçon",
+        "garçons",
+        "garcon",
+        "garcons",
+        "boy",
+        "boys",
+        "homme",
+        "hommes",
+        "male",
+        "man",
+        "men",
+        "m",
+        "h",
+    }
+)
 
 UNICODE_FONT_CANDIDATES: Tuple[Tuple[str, str, str], ...] = (
     (
@@ -71,6 +114,16 @@ class PoolCreateData:
     name: str
 
 
+@dataclass
+class ExcelImportResult:
+    """Summary counters for an Excel competitor import."""
+
+    imported_count: int
+    skipped_cancelled: int = 0
+    skipped_duplicates: int = 0
+    categories_detected: int = 0
+
+
 def create_competition(db_connection: sqlite3.Connection, competition_name: str, date_str: str) -> int:
     query = "INSERT INTO competition (name, event_date) VALUES (?, ?)"
     cursor = db_connection.cursor()
@@ -107,56 +160,221 @@ def register_competitor_manually(db_connection: sqlite3.Connection, registration
             f"Could not register competitor. {registration.first_name} {registration.last_name} might already exist.")
 
 
-def _find_column_index(headers: Dict[int, str], possible_names: List[str]) -> Optional[int]:
-    for col_idx, header_val in headers.items():
-        if header_val.strip().lower() in possible_names: return col_idx
+def _strip_emojis(value: str) -> str:
+    """Remove emojis and unsupported symbol characters from text."""
+    kept_chars = []
+    for ch in value:
+        code = ord(ch)
+        if code > 0xFFFF or 0xFE00 <= code <= 0xFE0F or code == 0x200D:
+            continue
+        if unicodedata.category(ch) in ("So", "Cs"):
+            continue
+        kept_chars.append(ch)
+    return " ".join("".join(kept_chars).split())
+
+
+def _normalize_gender(raw_gender: str) -> str:
+    """Normalize a gender label into 'Boys', 'Girls', or cleaned text."""
+    cleaned = _strip_emojis(raw_gender)
+    if not cleaned:
+        return ""
+    tokens = [
+        tok for tok in re.split(r"[\s/\-_]+", cleaned.lower()) if tok
+    ]
+    if any(tok in GIRLS_TOKENS for tok in tokens):
+        return "Girls"
+    if any(tok in BOYS_TOKENS for tok in tokens):
+        return "Boys"
+    return cleaned
+
+
+def _category_already_has_gender(category: str, gender: str) -> bool:
+    """Check whether the category label already includes the gender."""
+    tokens = {
+        tok for tok in re.split(r"[\s/\-_]+", category.lower()) if tok
+    }
+    if gender == "Girls":
+        return bool(tokens & GIRLS_TOKENS)
+    if gender == "Boys":
+        return bool(tokens & BOYS_TOKENS)
+    return gender.lower() in tokens
+
+
+def _build_category_name(
+    raw_category: str, raw_gender: Optional[str] = None
+) -> str:
+    """Combine age category and optional gender, preserving age label."""
+    category = _strip_emojis(raw_category) or "Open"
+    if not raw_gender:
+        return category
+    gender = _normalize_gender(raw_gender)
+    if not gender:
+        return category
+    if _category_already_has_gender(category, gender):
+        return category
+    return f"{category} - {gender}"
+
+
+def _find_column_index(
+    headers: Dict[int, str],
+    possible_names: List[str],
+    exclude_terms: Optional[List[str]] = None,
+    prefer_terms: Optional[List[str]] = None,
+) -> Optional[int]:
+    """Find the best matching column index for a header specification."""
+    excludes = [term.lower() for term in (exclude_terms or [])]
+    prefers = [term.lower() for term in (prefer_terms or [])]
+
+    filtered: List[Tuple[int, str]] = []
     for col_idx, header_val in headers.items():
         clean_header = header_val.strip().lower()
-        for name in possible_names:
-            if name == "nom" and ("pre" in clean_header or "pré" in clean_header): continue
-            if name in clean_header: return col_idx
+        if any(term in clean_header for term in excludes):
+            continue
+        filtered.append((col_idx, clean_header))
+
+    preferred_cols = [
+        item for item in filtered
+        if any(term in item[1] for term in prefers)
+    ]
+    other_cols = [
+        item for item in filtered if item not in preferred_cols
+    ]
+    search_groups = [preferred_cols, other_cols] if prefers else [filtered]
+
+    for group in search_groups:
+        for col_idx, clean_header in group:
+            if clean_header in possible_names:
+                return col_idx
+        for col_idx, clean_header in group:
+            for name in possible_names:
+                if name == "nom" and (
+                    "pre" in clean_header or "pré" in clean_header
+                ):
+                    continue
+                if name in clean_header:
+                    return col_idx
     return None
 
 
-def import_competitors_from_excel(db_connection: sqlite3.Connection, file_path: str, competition_id: int) -> int:
+def import_competitors_from_excel(
+    db_connection: sqlite3.Connection, file_path: str, competition_id: int
+) -> ExcelImportResult:
+    """Import competitors from an Excel sheet with 1 or 2 category cols."""
     try:
-        workbook = openpyxl.load_workbook(file_path)
+        workbook = openpyxl.load_workbook(file_path, data_only=True)
         sheet = workbook.active
     except Exception:
         raise ValueError("Invalid Excel document.")
 
     headers: Dict[int, str] = {}
     for col_idx, cell in enumerate(sheet[1], start=1):
-        if cell.value: headers[col_idx] = str(cell.value)
+        if cell.value:
+            headers[col_idx] = str(cell.value)
 
-    first_name_idx = _find_column_index(headers, ["first", "prenom", "prénom", "name"])
-    last_name_idx = _find_column_index(headers, ["last", "nom", "family"])
+    name_excludes = ["payeur", "payer", "tarif", "billet", "code"]
+    name_prefers = ["participant", "skater", "rider"]
+
+    first_name_idx = _find_column_index(
+        headers,
+        ["first", "prenom", "prénom", "name"],
+        exclude_terms=name_excludes,
+        prefer_terms=name_prefers,
+    )
+    last_name_idx = _find_column_index(
+        headers,
+        ["last", "nom", "family"],
+        exclude_terms=name_excludes,
+        prefer_terms=name_prefers,
+    )
     category_idx = _find_column_index(headers, ["cat", "division"])
+    gender_idx = _find_column_index(
+        headers, ["genre", "gender", "sexe", "sex"]
+    )
     nationality_idx = _find_column_index(headers, ["nat", "country", "pays"])
+    status_idx = _find_column_index(headers, ["statut", "status"])
 
     if not first_name_idx or not last_name_idx:
-        raise KeyError("Could not find required 'First Name' and 'Last Name' columns.")
+        raise KeyError(
+            "Could not find required 'First Name' and 'Last Name' columns."
+        )
 
     imported_count = 0
+    skipped_cancelled = 0
+    skipped_duplicates = 0
+    categories_seen = set()
+
     for row_index in range(2, sheet.max_row + 1):
-        first_name = sheet.cell(row=row_index, column=first_name_idx).value
-        last_name = sheet.cell(row=row_index, column=last_name_idx).value
-        if not first_name or not last_name: continue
+        if status_idx:
+            status_val = sheet.cell(row=row_index, column=status_idx).value
+            if status_val:
+                status_text = str(status_val).strip().lower()
+                if any(kw in status_text for kw in CANCELLED_STATUS_KEYWORDS):
+                    skipped_cancelled += 1
+                    continue
 
-        category_val = str(sheet.cell(row=row_index, column=category_idx).value).strip() if category_idx and sheet.cell(
-            row=row_index, column=category_idx).value else "Open Boy"
-        nationality_val = str(
-            sheet.cell(row=row_index, column=nationality_idx).value).strip() if nationality_idx and sheet.cell(
-            row=row_index, column=nationality_idx).value else "FRA"
+        raw_first = sheet.cell(row=row_index, column=first_name_idx).value
+        raw_last = sheet.cell(row=row_index, column=last_name_idx).value
+        if not raw_first or not raw_last:
+            continue
 
-        reg = CompetitorRegistration(competition_id, str(first_name).strip(), str(last_name).strip(), category_val,
-                                     nationality_val.upper())
+        first_name = _strip_emojis(str(raw_first))
+        last_name = _strip_emojis(str(raw_last))
+        if not first_name or not last_name:
+            continue
+
+        raw_cat_cell = (
+            sheet.cell(row=row_index, column=category_idx).value
+            if category_idx
+            else None
+        )
+        raw_gender_cell = (
+            sheet.cell(row=row_index, column=gender_idx).value
+            if gender_idx
+            else None
+        )
+
+        raw_gender = (
+            str(raw_gender_cell).strip() if raw_gender_cell else None
+        )
+        if raw_cat_cell:
+            raw_category = str(raw_cat_cell).strip()
+        elif raw_gender:
+            raw_category = "Open"
+        else:
+            raw_category = "Open Boy"
+
+        category_val = _build_category_name(raw_category, raw_gender)
+
+        raw_nat_cell = (
+            sheet.cell(row=row_index, column=nationality_idx).value
+            if nationality_idx
+            else None
+        )
+        nationality_clean = (
+            _strip_emojis(str(raw_nat_cell)) if raw_nat_cell else ""
+        )
+        nationality_val = (nationality_clean or "FRA").upper()
+
+        reg = CompetitorRegistration(
+            competition_id,
+            first_name,
+            last_name,
+            category_val,
+            nationality_val,
+        )
         try:
             register_competitor_manually(db_connection, reg)
             imported_count += 1
+            categories_seen.add(category_val)
         except ValueError:
-            pass
-    return imported_count
+            skipped_duplicates += 1
+
+    return ExcelImportResult(
+        imported_count=imported_count,
+        skipped_cancelled=skipped_cancelled,
+        skipped_duplicates=skipped_duplicates,
+        categories_detected=len(categories_seen),
+    )
 
 
 def create_pool(db_connection: sqlite3.Connection, pool_data: PoolCreateData) -> int:
@@ -589,19 +807,6 @@ def get_global_ranking(db_connection: sqlite3.Connection, competition_id: int, c
             rank_counter += 1
 
     return ranking
-
-
-def _strip_emojis(value: str) -> str:
-    """Remove emojis and unsupported symbol characters from text."""
-    kept_chars = []
-    for ch in value:
-        code = ord(ch)
-        if code > 0xFFFF or 0xFE00 <= code <= 0xFE0F or code == 0x200D:
-            continue
-        if unicodedata.category(ch) in ("So", "Cs"):
-            continue
-        kept_chars.append(ch)
-    return " ".join("".join(kept_chars).split())
 
 
 def _find_unicode_font_paths() -> Optional[Dict[str, str]]:
