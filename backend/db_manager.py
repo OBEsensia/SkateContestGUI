@@ -1,11 +1,13 @@
-import sqlite3
 import logging
+import os
+import sqlite3
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-DB_NAME: str = "skate_contest.db"
+BACKEND_DIR: str = os.path.dirname(os.path.abspath(__file__))
+DB_NAME: str = os.path.join(BACKEND_DIR, "skate_contest.db")
 
 
 def get_connection(db_path: str = DB_NAME) -> sqlite3.Connection:
@@ -29,8 +31,10 @@ def setup_database(db_path: str = DB_NAME) -> None:
     Initializes the complete database schema with required tables.
     Integrates competition, category, competitor, pool, run, and score tables.
     """
+    connection = None
     try:
-        with get_connection(db_path) as connection:
+        connection = get_connection(db_path)
+        with connection:
             cursor = connection.cursor()
 
             # 1. Table: competition
@@ -134,3 +138,6 @@ def setup_database(db_path: str = DB_NAME) -> None:
     except sqlite3.Error as error:
         logger.error(f"Failed to initialize the database: {error}")
         raise sqlite3.Error(f"Database setup error: {error}")
+    finally:
+        if connection is not None:
+            connection.close()
