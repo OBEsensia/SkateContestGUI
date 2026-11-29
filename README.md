@@ -5,8 +5,8 @@ A real-time, local-network web application designed to manage skateboarding comp
 ## 🌟 Key Features
 
 ### 1. Registration & Management (Phase 1)
-* **Smart Excel Import**: Instantly load skater lists via `.xlsx` files. The algorithm automatically resolves first name/last name column conflicts and parses categories.
-* **Manual Wildcard Entry**: Add last-minute skaters on the fly directly from the control interface.
+* **Smart Excel Import**: Instantly load skater lists via `.xlsx` files. The importer supports both single-column category sheets and two-column registration exports (such as HelloAsso `Genre / Gender` + `Catégorie / Category`, consolidating them into labels like `Open U18 years old - Boys` and `Open U18 years old - Girls`). It automatically prioritizes participant names over payer columns (`Nom payeur` / `Prénom payeur`), skips cancelled/refunded orders (`Annulé`, `Remboursé`, etc.) and duplicates, strips emojis from nationalities/names, and displays an import summary in the Control Room.
+* **Manual Wildcard Entry**: Add last-minute skaters on the fly directly from the control interface, with a dynamic category input pre-populated from the competition's existing categories (while still supporting custom category names).
 * **Event Custom Branding**: Upload a custom event logo (vector, png, jpeg). The logo and competition name are securely stored and automatically pushed to the public scoreboard and official PDF exports to professionalize your event's visual identity.
 
 ### 2. Tournament Sandbox & Phase Engine (Phase 2)
@@ -26,12 +26,12 @@ A real-time, local-network web application designed to manage skateboarding comp
 * **Anti-Deadlock Security**: If a voting session gets stuck, the **⏹️ EXIT LIVE** button sends an asynchronous cancellation signal, clears the server's WebSocket cache, and instantly unlocks the organizer and judge interfaces.
 
 ### 4. Reporting & Archiving (Phase 4)
-* **1-Click Printables (A4 PDF)**: Instantly generate professional A4 PDF exports for **Start Lists** (grouped by Heat) and **Rankings**. These files are beautifully branded with your Event Logo, Event Name, and Category, ready to be printed and pinned on the skatepark wall.
+* **1-Click Printables (A4 PDF)**: Instantly generate professional A4 PDF exports for **Start Lists** (grouped by Heat) and **Rankings**. PDFs use system Unicode TrueType fonts to preserve accented European characters (e.g., `Žáčková`, `Dąbrowska`, `Lukeš`), strip non-renderable emojis safely, embed your Event Logo, Event Name, and Category, and use descriptive Start List filenames including both category and phase (e.g., `StartList_Open_U18_years_old-Boys_Qualifications.pdf`).
 * **Multi-Tab Excel Export**: Generate an official `.xlsx` results file with one click (one tab per category and phase).
 * **Full Traceability**: Exports list the actual rank, individual Run scores (1, 2, and 3), highlight **DNS** skaters in red, and explicitly state if a skater qualified for the next phase.
 
 ### 5. 🔄 Event Switching & Data Isolation
-* **New / Switch Event**: Safely close the active competition to create a new one or load a previous archive. This action purges the organizer's local session cache to guarantee zero data overlap between contests and attempts to broadcast a global wipe signal to all connected interfaces.
+* **New / Switch Event**: Safely close the active competition to create a new one or load a previous archive. Creating or closing an event automatically refreshes the existing competitions selector, purges the organizer's local session cache (and recovers cleanly from stale browser state after a database reset), and broadcasts a wipe signal to connected screens. The SQLite database path is anchored to `backend/skate_contest.db` regardless of the working directory.
 
 ---
 
@@ -120,11 +120,12 @@ npm run build
 Note: This will automatically generate the index.html and assets in the backend/static/ directory.
 
 ### Step 2: Setup the Backend
-Navigate to the backend directory and install the required Python packages.
+From the project root directory, install the required Python packages (`fastapi`, `uvicorn`, `openpyxl`, `python-multipart`, `fpdf2`, `qrcode[pil]`):
 
 ```bash
-cd backend
-pip install fastapi uvicorn pydantic openpyxl python-multipart websockets fpdf2
+pip install -r requirements.txt
+# Or install via pyproject.toml:
+pip install -e .
 ```
 
 ## 🔄 Updating the Application
@@ -186,13 +187,39 @@ Once the server is running, access the interfaces via any web browser on the sam
 ### End of Contest
 Click the 🏆 SHOW PODIUM (END CONTEST) button in the Control Room to switch the public Score Board to a celebratory fullscreen display of the Top 3 skaters.
 
+## 🧪 Running Tests
+
+The backend includes a self-contained `unittest` suite (32 tests) and an end-to-end integration test script, covering:
+* Score calculation rules (3-judge average, 5-judge drop high/low, validation errors)
+* SQLite schema initialization, unique constraints, and cascade deletes
+* HelloAsso 2-column & legacy 1-column Excel import, gender separation, payer exclusion, cancelled row filtering, and emoji sanitization
+* Pool assignment, auto-qualification heat balancing, phase rankings, next-phase cut/reverse order, global ranking, and score overrides
+* Multi-mode Excel exports, Unicode/fallback PDF generation, and FastAPI endpoint handlers
+
+Run the full unit test suite from the repository root:
+```bash
+python -m unittest discover -s backend/tests -t backend -v
+```
+
+Run the backend integration test script:
+```bash
+# Linux / macOS
+PYTHONPATH=backend python backend/test_backend.py
+
+# Windows PowerShell
+$env:PYTHONPATH = "backend"; python backend/test_backend.py
+```
+
 ## 🛠️ Project Structure
 ```Plaintext
 .
 ├── backend/
 │   ├── main.py                  # FastAPI server, API Endpoints & WebSocket Logic
-│   ├── db_manager.py            # SQLite schema initialization
+│   ├── db_manager.py            # SQLite schema initialization (anchored DB path)
 │   ├── competition_manager.py   # Complex SQL queries, ranking math, Excel/PDF engine
+│   ├── score_calculator.py      # Judge score averaging (3 or 5 judges)
+│   ├── test_backend.py          # End-to-end backend integration test script
+│   ├── tests/                   # Backend unittest suite (32 unit tests)
 │   ├── skate_contest.db         # Auto-generated relational SQLite database
 │   ├── uploads/                 # Secure directory for Event Logos
 │   └── static/                  # Production folder serving the compiled Frontend
@@ -205,6 +232,8 @@ Click the 🏆 SHOW PODIUM (END CONTEST) button in the Control Room to switch th
 │           ├── ControlRoom.vue  # Organizer Dashboard 
 │           ├── JudgePad.vue     # Judge Tablet 
 │           └── ScoreBoard.vue   # Public Display
+├── pyproject.toml               # Python project metadata & dependencies
+├── requirements.txt             # Python dependencies list
 ├── start_skate_contest.bat      # Windows automated startup script
 ├── update_skate_contest.bat     # 1-click Update & Deployment script
 └── update.py                    # Update logic (Git, Build, DB Schema check)
