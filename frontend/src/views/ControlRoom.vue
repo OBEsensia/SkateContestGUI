@@ -69,14 +69,10 @@
             <div class="input-row-small">
               <input v-model="newSkaterFirstName" type="text" placeholder="First Name" />
               <input v-model="newSkaterLastName" type="text" placeholder="Last Name" />
-              <select v-model="newSkaterCategory">
-                <option value="U12 Boy">U12 Boy</option>
-                <option value="U12 Girl">U12 Girl</option>
-                <option value="U15 Boy">U15 Boy</option>
-                <option value="U15 Girl">U15 Girl</option>
-                <option value="Open Boy">Open Boy</option>
-                <option value="Open Girl">Open Girl</option>
-              </select>
+              <input v-model="newSkaterCategory" list="manual-category-options" type="text" placeholder="Category" />
+              <datalist id="manual-category-options">
+                <option v-for="cat in manualCategoryOptions" :key="cat" :value="cat" />
+              </datalist>
               <input v-model="newSkaterNationality" type="text" placeholder="Nationality (e.g. FRA)" maxlength="3" />
               <button class="btn primary" @click="addSkaterManually">Add Skater</button>
             </div>
@@ -625,6 +621,15 @@ const editCompetitorId = ref(null);
 const editRunNumber = ref(null);
 const editScores = ref({});
 
+const defaultManualCategories = ['U12 Boy', 'U12 Girl', 'U15 Boy', 'U15 Girl', 'Open Boy', 'Open Girl'];
+
+const manualCategoryOptions = computed(() => {
+  if (categories.value.length > 0) {
+    return categories.value.map(c => c.name);
+  }
+  return defaultManualCategories;
+});
+
 const unassignedSkaters = computed(() => {
   if (!selectedCategoryId.value) return [];
   const categorySkaters = registeredSkaters.value.filter(s => s.category_id === selectedCategoryId.value);
@@ -929,6 +934,9 @@ const fetchCategories = async () => {
     const response = await fetch(`/competitions/${competitionId.value}/categories/`);
     if (response.ok) {
       categories.value = await response.json();
+      if (categories.value.length > 0 && !categories.value.some(c => c.name === newSkaterCategory.value)) {
+        newSkaterCategory.value = categories.value[0].name;
+      }
     }
   } catch (error) { console.error(error); }
 };
@@ -1024,16 +1032,44 @@ const uploadExcel = async (event) => {
   if (!file) return;
   const formData = new FormData();
   formData.append('file', file);
+  uploadMessage.value = "Importing...";
   try {
     const response = await fetch(`/competitions/${competitionId.value}/import-excel/`, {
       method: 'POST', body: formData
     });
     if (response.ok) {
+      const data = await response.json();
       await fetchRegisteredSkaters();
       await fetchCategories();
-      uploadMessage.value = "Import successful!";
+      if (categories.value.length > 0 && !selectedCategoryId.value) {
+        selectedCategoryId.value = categories.value[0].id;
+        await fetchPools();
+      }
+      const parts = [`Imported ${data.imported_count} skater(s)`];
+      if (data.categories_detected !== undefined) {
+        parts.push(`${data.categories_detected} category/ies`);
+      }
+      if (data.skipped_cancelled) {
+        parts.push(`${data.skipped_cancelled} cancelled skipped`);
+      }
+      if (data.skipped_duplicates) {
+        parts.push(`${data.skipped_duplicates} duplicate(s) skipped`);
+      }
+      uploadMessage.value = parts.join(' • ');
+    } else {
+      let errorDetail = response.statusText;
+      try {
+        const errData = await response.json();
+        if (errData.detail) errorDetail = errData.detail;
+      } catch (_) {}
+      uploadMessage.value = `Import error: ${errorDetail}`;
     }
-  } catch (error) { console.error(error); }
+  } catch (error) {
+    console.error(error);
+    uploadMessage.value = `Import failed: ${error.message || 'Network error'}`;
+  } finally {
+    event.target.value = '';
+  }
 };
 
 const addSkaterManually = async () => {
