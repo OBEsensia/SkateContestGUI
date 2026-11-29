@@ -1,6 +1,7 @@
 import logging
 import json
 import os
+import re
 import shutil
 import sqlite3
 import glob
@@ -527,6 +528,17 @@ def export_ranking_pdf_endpoint(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+def _sanitize_filename_part(value: str) -> str:
+    """Sanitize a string for safe inclusion in a downloaded filename."""
+    cleaned = "".join(
+        ch for ch in value if ord(ch) <= 0xFFFF and ord(ch) >= 32
+    )
+    cleaned = re.sub(r"\s*-\s*", "-", cleaned.strip())
+    cleaned = re.sub(r'[<>:"/\\|?*]+', "_", cleaned)
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    return re.sub(r"_+", "_", cleaned).strip("_")
+
+
 # Génération du PDF des Ordres de Passage (A4)
 @app.get("/competitions/{competition_id}/categories/{category_id}/export-startlist-pdf/")
 def export_startlist_pdf_endpoint(
@@ -540,9 +552,23 @@ def export_startlist_pdf_endpoint(
             BASE_DIR, f"startlist_{competition_id}_{category_id}_{phase}.pdf"
         )
         export_startlist_pdf(db_conn, competition_id, category_id, phase, file_path, LOGOS_DIR)
+
+        cursor = db_conn.cursor()
+        cursor.execute("SELECT name FROM category WHERE id = ?", (category_id,))
+        cat_row = cursor.fetchone()
+        safe_category = (
+            _sanitize_filename_part(cat_row[0]) if cat_row and cat_row[0] else ""
+        )
+        safe_phase = _sanitize_filename_part(phase) or phase
+        download_name = (
+            f"StartList_{safe_category}_{safe_phase}.pdf"
+            if safe_category
+            else f"StartList_{safe_phase}.pdf"
+        )
+
         return FileResponse(
             path=file_path,
-            filename=f"StartList_{phase}.pdf",
+            filename=download_name,
             media_type="application/pdf"
         )
     except Exception as error:
