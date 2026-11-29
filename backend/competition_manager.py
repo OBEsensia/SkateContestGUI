@@ -1,10 +1,12 @@
+import glob
 import logging
-import sqlite3
 import math
 import os
-import glob
+import sqlite3
+import unicodedata
 from dataclasses import dataclass
-from typing import Optional, Dict, List, Any
+from typing import Any, Dict, List, Optional, Tuple
+
 import openpyxl
 from openpyxl.styles import Font, PatternFill
 
@@ -15,6 +17,34 @@ except ImportError:
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+UNICODE_FONT_CANDIDATES: Tuple[Tuple[str, str, str], ...] = (
+    (
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/ariali.ttf",
+    ),
+    (
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/segoeuii.ttf",
+    ),
+    (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+    ),
+    (
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+    ),
+    (
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+    ),
+)
 
 
 @dataclass
@@ -561,44 +591,118 @@ def get_global_ranking(db_connection: sqlite3.Connection, competition_id: int, c
     return ranking
 
 
+def _strip_emojis(value: str) -> str:
+    """Remove emojis and unsupported symbol characters from text."""
+    kept_chars = []
+    for ch in value:
+        code = ord(ch)
+        if code > 0xFFFF or 0xFE00 <= code <= 0xFE0F or code == 0x200D:
+            continue
+        if unicodedata.category(ch) in ("So", "Cs"):
+            continue
+        kept_chars.append(ch)
+    return " ".join("".join(kept_chars).split())
+
+
+def _find_unicode_font_paths() -> Optional[Dict[str, str]]:
+    """Locate a cross-platform Unicode TrueType font family."""
+    for regular, bold, italic in UNICODE_FONT_CANDIDATES:
+        if all(os.path.exists(path) for path in (regular, bold, italic)):
+            return {"": regular, "B": bold, "I": italic}
+    return None
+
+
 if FPDF:
     class SkateContestPDF(FPDF):
-        def __init__(self, comp_name: str, logo_path: Optional[str], title: str):
-            super().__init__(orientation="P", unit="mm", format="A4")
-            self.comp_name = comp_name
-            self.logo_path = logo_path
-            self.doc_title = title
+        """A4 PDF generator with Unicode font support and logo header."""
 
-        def header(self):
-            # Position Y de base si aucun logo n'est présent
+        def __init__(
+            self, comp_name: str, logo_path: Optional[str], title: str
+        ) -> None:
+            super().__init__(orientation="P", unit="mm", format="A4")
+            font_paths = _find_unicode_font_paths()
+            if font_paths:
+                for style, font_path in font_paths.items():
+                    self.add_font("AppSans", style, font_path)
+                self.font_family_name = "AppSans"
+                self.is_unicode_font = True
+            else:
+                self.font_family_name = "helvetica"
+                self.is_unicode_font = False
+                logger.warning(
+                    "No Unicode TTF font found; falling back to helvetica."
+                )
+
+            self.comp_name = self.sanitize_text(comp_name)
+            self.logo_path = logo_path
+            self.doc_title = self.sanitize_text(title)
+
+        def sanitize_text(self, value: Any) -> str:
+            """Clean text so PDF rendering never fails on emojis/symbols."""
+            if value is None:
+                return ""
+            cleaned = _strip_emojis(str(value))
+            if self.is_unicode_font:
+                return cleaned
+            return (
+                unicodedata.normalize("NFKD", cleaned)
+                .encode("latin-1", "ignore")
+                .decode("latin-1")
+            )
+
+        def header(self) -> None:
             start_y = 15
 
             if self.logo_path and os.path.exists(self.logo_path):
                 try:
-                    # Le logo commence à y=8 avec une hauteur de 20 (descend jusqu'à y=28)
                     self.image(self.logo_path, x=10, y=8, h=20)
-                    # On repousse le texte sous le logo (28 + 4mm de marge)
                     start_y = 32
-                except Exception as e:
-                    logger.error(f"Could not load logo for PDF: {e}")
+                except Exception as error:
+                    logger.error(f"Could not load logo for PDF: {error}")
 
             self.set_y(start_y)
-            self.set_font("helvetica", "B", 16)
-            self.cell(w=0, h=8, text=self.comp_name, align="C", new_x="LMARGIN", new_y="NEXT")
+            self.set_font(self.font_family_name, "B", 16)
+            self.cell(
+                w=0,
+                h=8,
+                text=self.comp_name,
+                align="C",
+                new_x="LMARGIN",
+                new_y="NEXT",
+            )
 
-            self.set_font("helvetica", "B", 12)
-            self.cell(w=0, h=8, text=self.doc_title, align="C", new_x="LMARGIN", new_y="NEXT")
+            self.set_font(self.font_family_name, "B", 12)
+            self.cell(
+                w=0,
+                h=8,
+                text=self.doc_title,
+                align="C",
+                new_x="LMARGIN",
+                new_y="NEXT",
+            )
             self.ln(10)
 
-        def footer(self):
+        def footer(self) -> None:
             self.set_y(-15)
-            self.set_font("helvetica", "I", 8)
-            self.cell(w=0, h=10, text=f"Page {self.page_no()}/{{nb}}", align="C")
+            self.set_font(self.font_family_name, "I", 8)
+            self.cell(
+                w=0, h=10, text=f"Page {self.page_no()}/{{nb}}", align="C"
+            )
 
 
-def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, category_id: int, phase: str,
-                       file_path: str, logo_dir: str, score_mode: str = "all", cut_threshold: int = 0) -> None:
-    if not FPDF: raise RuntimeError("fpdf2 is not installed.")
+def export_ranking_pdf(
+    db_connection: sqlite3.Connection,
+    competition_id: int,
+    category_id: int,
+    phase: str,
+    file_path: str,
+    logo_dir: str,
+    score_mode: str = "all",
+    cut_threshold: int = 0,
+) -> None:
+    """Export a phase ranking table to an A4 PDF document."""
+    if not FPDF:
+        raise RuntimeError("fpdf2 is not installed.")
 
     cursor = db_connection.cursor()
     cursor.execute("SELECT name FROM competition WHERE id=?", (competition_id,))
@@ -608,9 +712,12 @@ def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, c
 
     logo_path = None
     files = glob.glob(os.path.join(logo_dir, f"comp_{competition_id}_logo.*"))
-    if files: logo_path = files[0]
+    if files:
+        logo_path = files[0]
 
-    ranking = get_phase_ranking(db_connection, competition_id, category_id, phase)
+    ranking = get_phase_ranking(
+        db_connection, competition_id, category_id, phase
+    )
 
     max_run = 0
     for r in ranking:
@@ -622,12 +729,13 @@ def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, c
     pdf = SkateContestPDF(comp_name, logo_path, title)
     pdf.alias_nb_pages()
     pdf.add_page()
-    pdf.set_font("helvetica", size=10)
+    pdf.set_font(pdf.font_family_name, size=10)
 
-    # Calcul du nombre de colonnes pour fusionner la ligne de Cut proprement
     cols = 3
-    if score_mode in ["all", "runs_only"]: cols += max_run
-    if score_mode in ["all", "best_only"]: cols += 1
+    if score_mode in ["all", "runs_only"]:
+        cols += max_run
+    if score_mode in ["all", "best_only"]:
+        cols += 1
 
     with pdf.table(text_align="CENTER") as table:
         row = table.row()
@@ -635,7 +743,6 @@ def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, c
         row.cell("Skater", align="LEFT")
         row.cell("Nat.")
 
-        # --- HEADER DYNAMIQUE ---
         if score_mode in ["all", "runs_only"]:
             for i in range(max_run):
                 row.cell(f"Run {i + 1}")
@@ -647,10 +754,12 @@ def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, c
             current_idx += 1
             row = table.row()
             row.cell(str(r["rank"]))
-            row.cell(f"{r['first_name']} {r['last_name']}", align="LEFT")
-            row.cell(r["nationality"])
+            skater_label = pdf.sanitize_text(
+                f"{r['first_name']} {r['last_name']}"
+            )
+            row.cell(skater_label, align="LEFT")
+            row.cell(pdf.sanitize_text(r["nationality"]))
 
-            # --- DATA DYNAMIQUE ---
             if score_mode in ["all", "runs_only"]:
                 for i in range(max_run):
                     score = r["run_scores"].get(i + 1, "")
@@ -665,17 +774,28 @@ def export_ranking_pdf(db_connection: sqlite3.Connection, competition_id: int, c
                 best = r["best_score"]
                 row.cell("DNS" if best < 0 else f"{best:.2f}")
 
-            # INSERTION DE LA LIGNE DE CUT (PDF)
             if cut_threshold > 0 and current_idx == cut_threshold:
                 cut_row = table.row()
-                cut_row.cell(f"--- QUALIFICATION CUT (TOP {cut_threshold}) ---", colspan=cols, align="CENTER")
+                cut_row.cell(
+                    f"--- QUALIFICATION CUT (TOP {cut_threshold}) ---",
+                    colspan=cols,
+                    align="CENTER",
+                )
 
     pdf.output(file_path)
 
 
-def export_startlist_pdf(db_connection: sqlite3.Connection, competition_id: int, category_id: int, phase: str,
-                         file_path: str, logo_dir: str) -> None:
-    if not FPDF: raise RuntimeError("fpdf2 is not installed.")
+def export_startlist_pdf(
+    db_connection: sqlite3.Connection,
+    competition_id: int,
+    category_id: int,
+    phase: str,
+    file_path: str,
+    logo_dir: str,
+) -> None:
+    """Export category start list pools to an A4 PDF document."""
+    if not FPDF:
+        raise RuntimeError("fpdf2 is not installed.")
 
     cursor = db_connection.cursor()
     cursor.execute("SELECT name FROM competition WHERE id=?", (competition_id,))
@@ -685,9 +805,12 @@ def export_startlist_pdf(db_connection: sqlite3.Connection, competition_id: int,
 
     logo_path = None
     files = glob.glob(os.path.join(logo_dir, f"comp_{competition_id}_logo.*"))
-    if files: logo_path = files[0]
+    if files:
+        logo_path = files[0]
 
-    pools = get_pools_with_competitors(db_connection, competition_id, category_id, phase)
+    pools = get_pools_with_competitors(
+        db_connection, competition_id, category_id, phase
+    )
 
     title = f"START LIST - {phase.upper()} - {cat_name.upper()}"
     pdf = SkateContestPDF(comp_name, logo_path, title)
@@ -695,9 +818,15 @@ def export_startlist_pdf(db_connection: sqlite3.Connection, competition_id: int,
     pdf.add_page()
 
     for pool in pools:
-        pdf.set_font("helvetica", "B", 12)
-        pdf.cell(w=0, h=10, text=pool["name"], new_x="LMARGIN", new_y="NEXT")
-        pdf.set_font("helvetica", size=10)
+        pdf.set_font(pdf.font_family_name, "B", 12)
+        pdf.cell(
+            w=0,
+            h=10,
+            text=pdf.sanitize_text(pool["name"]),
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
+        pdf.set_font(pdf.font_family_name, size=10)
 
         with pdf.table(text_align="CENTER") as table:
             row = table.row()
@@ -708,8 +837,11 @@ def export_startlist_pdf(db_connection: sqlite3.Connection, competition_id: int,
             for skater in pool["competitors"]:
                 row = table.row()
                 row.cell(str(skater["start_order"]))
-                row.cell(f"{skater['first_name']} {skater['last_name']}", align="LEFT")
-                row.cell(skater["nationality"])
+                skater_label = pdf.sanitize_text(
+                    f"{skater['first_name']} {skater['last_name']}"
+                )
+                row.cell(skater_label, align="LEFT")
+                row.cell(pdf.sanitize_text(skater["nationality"]))
         pdf.ln(5)
 
     pdf.output(file_path)
