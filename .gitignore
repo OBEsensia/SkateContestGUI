@@ -8,6 +8,7 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+*.egg-info/
 
 # Frontend dependencies and builds
 frontend/node_modules/
@@ -18,6 +19,8 @@ backend/uploads/
 # Database and temporary processing files
 backend/*.db
 backend/temp_*.xlsx
+/backend/ranking_*.pdf
+/backend/startlist_*.pdf
 
 # OS generated files
 .DS_Store
