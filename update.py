@@ -1,6 +1,8 @@
 import os
-import subprocess
+import shutil
 import sqlite3
+import subprocess
+from typing import Any, Dict, List, Tuple
 
 
 def run_command(command: str, cwd: str = None) -> None:
@@ -19,54 +21,107 @@ def get_current_git_tag() -> str:
         return "v0.0.0"
 
 
+def _get_logical_schema(db_path: str) -> Dict[str, List[Tuple[Any, ...]]]:
+    """Read table names and column definitions via PRAGMA table_info."""
+    connection = None
+    try:
+        connection = sqlite3.connect(db_path)
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+        table_names = [row[0] for row in cursor.fetchall()]
+        schema: Dict[str, List[Tuple[Any, ...]]] = {}
+        for table_name in table_names:
+            cursor.execute(f"PRAGMA table_info({table_name})")
+            schema[table_name] = [
+                (col[1], col[2], col[3], col[4], col[5])
+                for col in cursor.fetchall()
+            ]
+        return schema
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _get_unique_backup_path(backend_dir: str, old_tag: str) -> str:
+    """Return a non-colliding backup path inside backend_dir."""
+    base_name = f"skate_contest_{old_tag}.db"
+    candidate = os.path.join(backend_dir, base_name)
+    if not os.path.exists(candidate):
+        return candidate
+    suffix = 1
+    while True:
+        candidate = os.path.join(
+            backend_dir, f"skate_contest_{old_tag}_{suffix}.db"
+        )
+        if not os.path.exists(candidate):
+            return candidate
+        suffix += 1
+
+
 def check_and_backup_database(old_tag: str) -> None:
-    """Compares current DB schema with the new code schema and backs up if different."""
-    db_path = os.path.join("backend", "skate_contest.db")
-    temp_db_path = os.path.join("backend", "temp_schema_check.db")
+    """Compare logical DB schema and apply additive migrations in-place."""
+    backend_dir = "backend"
+    db_path = os.path.join(backend_dir, "skate_contest.db")
+    temp_db_path = os.path.join(backend_dir, "temp_schema_check.db")
 
     if not os.path.exists(db_path):
         print("\n---> No existing database found. Fresh start.")
         return
 
-    # 1. Read the schema of the existing database
-    conn_old = sqlite3.connect(db_path)
-    cursor_old = conn_old.cursor()
-    cursor_old.execute(
-        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-    old_schema = cursor_old.fetchall()
-    conn_old.close()
+    current_schema = _get_logical_schema(db_path)
 
-    # 2. Generate the new expected schema using the updated db_manager.py
-    inline_script = f"""
-import sys
-sys.path.append('backend')
-from db_manager import setup_database
-setup_database('{os.path.basename(temp_db_path)}')
-"""
-    # Run the import in a subprocess to ensure it uses the newly pulled code
-    subprocess.run(["python", "-c", inline_script], check=True, cwd="backend")
+    # Generate expected schema using the updated db_manager.py
+    inline_temp_script = (
+        "import sys; sys.path.append('.'); "
+        "from db_manager import initialize_database; "
+        f"initialize_database('{os.path.basename(temp_db_path)}')"
+    )
+    subprocess.run(
+        ["python", "-c", inline_temp_script], check=True, cwd=backend_dir
+    )
 
-    # 3. Read the schema of the newly generated temp database
-    conn_new = sqlite3.connect(temp_db_path)
-    cursor_new = conn_new.cursor()
-    cursor_new.execute(
-        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-    new_schema = cursor_new.fetchall()
-    conn_new.close()
+    try:
+        expected_schema = _get_logical_schema(temp_db_path)
+    finally:
+        if os.path.exists(temp_db_path):
+            os.remove(temp_db_path)
 
-    # 4. Clean up the temporary database
-    if os.path.exists(temp_db_path):
-        os.remove(temp_db_path)
-
-    # 5. Compare schemas and rename if changes are detected
-    if old_schema != new_schema:
-        backup_name = f"skate_contest_{old_tag}.db"
-        backup_path = os.path.join("backend", backup_name)
-        print(f"\n---> [WARNING] Database structure changed!")
-        print(f"---> Backing up old database to: {backup_name}")
-        os.rename(db_path, backup_path)
-    else:
+    if current_schema == expected_schema:
         print("\n---> Database structure is identical. No backup needed.")
+        return
+
+    backup_path = _get_unique_backup_path(backend_dir, old_tag)
+    print("\n---> [INFO] Database structure changed.")
+    print(f"---> Creating safety backup: {os.path.basename(backup_path)}")
+    shutil.copy2(db_path, backup_path)
+
+    # Apply additive migrations directly on the existing database
+    inline_migrate_script = (
+        "import sys; sys.path.append('.'); "
+        "from db_manager import initialize_database; "
+        "initialize_database('skate_contest.db')"
+    )
+    subprocess.run(
+        ["python", "-c", inline_migrate_script], check=True, cwd=backend_dir
+    )
+
+    migrated_schema = _get_logical_schema(db_path)
+    if migrated_schema == expected_schema:
+        print(
+            "---> Database migrated in-place without data loss. "
+            f"Safety backup kept at {os.path.basename(backup_path)}."
+        )
+        return
+
+    print(
+        "---> [WARNING] Incompatible schema change detected. "
+        f"Resetting database; previous data preserved in "
+        f"{os.path.basename(backup_path)}."
+    )
+    os.remove(db_path)
 
 
 def main() -> None:
