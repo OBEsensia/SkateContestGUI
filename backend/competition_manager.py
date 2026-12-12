@@ -132,6 +132,131 @@ def create_competition(db_connection: sqlite3.Connection, competition_name: str,
     return cursor.lastrowid
 
 
+@dataclass
+class CompetitionDeletionResult:
+    """Summary of a batch competition deletion."""
+
+    deleted_ids: List[int]
+    skipped_archived_ids: List[int]
+    removed_files: int = 0
+
+
+def list_competitions(
+    db_connection: sqlite3.Connection, include_archived: bool = False
+) -> List[Dict[str, Any]]:
+    """List competitions with archive status and skater/category counts."""
+    query = """
+        SELECT c.id, c.name, c.event_date, c.is_archived,
+               (SELECT COUNT(*) FROM competitor WHERE competition_id = c.id),
+               (SELECT COUNT(*) FROM category WHERE competition_id = c.id)
+        FROM competition c
+    """
+    if not include_archived:
+        query += " WHERE c.is_archived = 0"
+    query += " ORDER BY c.id DESC"
+
+    cursor = db_connection.cursor()
+    cursor.execute(query)
+    return [
+        {
+            "id": row[0],
+            "name": row[1],
+            "event_date": row[2],
+            "is_archived": bool(row[3]),
+            "skater_count": row[4],
+            "category_count": row[5],
+        }
+        for row in cursor.fetchall()
+    ]
+
+
+def set_competitions_archived(
+    db_connection: sqlite3.Connection,
+    competition_ids: List[int],
+    archived: bool,
+) -> int:
+    """Archive or unarchive competitions; return the number updated."""
+    if not competition_ids:
+        return 0
+    placeholders = ", ".join("?" for _ in competition_ids)
+    cursor = db_connection.cursor()
+    cursor.execute(
+        f"UPDATE competition SET is_archived = ? WHERE id IN ({placeholders})",
+        (1 if archived else 0, *competition_ids),
+    )
+    db_connection.commit()
+    return cursor.rowcount
+
+
+def _competition_file_patterns(
+    competition_id: int, logo_dir: str, export_dir: str
+) -> List[str]:
+    """Return glob patterns of files generated for a competition."""
+    return [
+        os.path.join(logo_dir, f"comp_{competition_id}_logo.*"),
+        os.path.join(export_dir, f"export_competition_{competition_id}.xlsx"),
+        os.path.join(export_dir, f"ranking_{competition_id}_*.pdf"),
+        os.path.join(export_dir, f"startlist_{competition_id}_*.pdf"),
+    ]
+
+
+def delete_competitions(
+    db_connection: sqlite3.Connection,
+    competition_ids: List[int],
+    logo_dir: str,
+    export_dir: str,
+) -> CompetitionDeletionResult:
+    """
+    Permanently delete active competitions and their generated files.
+
+    Archived competitions are protected and skipped: they must be
+    unarchived first. Related categories, skaters, pools, runs and scores
+    are removed through SQLite ON DELETE CASCADE constraints.
+    """
+    if not competition_ids:
+        return CompetitionDeletionResult(deleted_ids=[], skipped_archived_ids=[])
+
+    placeholders = ", ".join("?" for _ in competition_ids)
+    cursor = db_connection.cursor()
+    cursor.execute(
+        f"SELECT id, is_archived FROM competition WHERE id IN ({placeholders})",
+        tuple(competition_ids),
+    )
+    rows = cursor.fetchall()
+    deletable_ids = [row[0] for row in rows if not row[1]]
+    skipped_ids = [row[0] for row in rows if row[1]]
+
+    if deletable_ids:
+        delete_placeholders = ", ".join("?" for _ in deletable_ids)
+        cursor.execute(
+            f"DELETE FROM competition WHERE id IN ({delete_placeholders})",
+            tuple(deletable_ids),
+        )
+        db_connection.commit()
+
+    removed_files = 0
+    for competition_id in deletable_ids:
+        for pattern in _competition_file_patterns(
+            competition_id, logo_dir, export_dir
+        ):
+            for file_path in glob.glob(pattern):
+                try:
+                    os.remove(file_path)
+                    removed_files += 1
+                except OSError as error:
+                    logger.warning(f"Could not remove {file_path}: {error}")
+
+    logger.info(
+        f"Deleted competitions {deletable_ids}; "
+        f"skipped archived {skipped_ids}; removed {removed_files} file(s)."
+    )
+    return CompetitionDeletionResult(
+        deleted_ids=deletable_ids,
+        skipped_archived_ids=skipped_ids,
+        removed_files=removed_files,
+    )
+
+
 def _get_or_create_category(db_connection: sqlite3.Connection, competition_id: int, category_name: str) -> int:
     cursor = db_connection.cursor()
     cursor.execute("SELECT id FROM category WHERE competition_id = ? AND name = ?", (competition_id, category_name))
