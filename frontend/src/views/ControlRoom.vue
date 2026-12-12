@@ -332,14 +332,14 @@
         <div class="panel-header">
           <h3>Judges Scoring & Override</h3>
           <span class="instruction-text" v-if="isVotingOpen">
-            ⌨️ Type score + <strong>Enter ↵</strong>. Use <strong>Tab ↹</strong> for next.
+            ⌨️ Auto-validates when leaving a box (or press <strong>Enter ↵</strong> / tap <strong>Validate</strong>).
           </span>
         </div>
 
         <div class="judges-grid">
           <div v-for="i in judgeCount" :key="i"
                class="judge-indicator"
-               :class="{ 'voted': receivedScores[i] !== undefined }">
+               :class="{ 'voted': receivedScores[i] !== undefined, 'invalid-score': judgeScoreErrors[i] }">
             <div class="judge-header">
                Judge {{ i }}
                <span v-if="judgeNames && judgeNames[i]"><br/>({{ judgeNames[i] }})</span>
@@ -349,13 +349,30 @@
               :id="'judge-input-' + i"
               v-if="isVotingOpen"
               type="number"
+              inputmode="decimal"
+              :enterkeyhint="i < judgeCount ? 'next' : 'done'"
               v-model.number="organizerScores[i]"
-              @keydown.enter="submitIndividualScore(i)"
+              @keydown.enter="submitIndividualScore(i, { focusNext: true, showAlert: true })"
+              @blur="submitIndividualScore(i, { focusNext: false, showAlert: false })"
+              @input="clearScoreError(i)"
               :placeholder="receivedScores[i] !== undefined ? receivedScores[i].toFixed(1) : '...'"
               min="0" max="100" step="0.1"
               class="judge-score-input"
             />
           </div>
+        </div>
+
+        <div v-if="isVotingOpen" class="validate-scores-row">
+          <span v-if="hasInvalidOrganizerScore" class="score-error-text">
+            ⚠️ Scores must be between 0 and 100.
+          </span>
+          <button
+            class="btn success"
+            @click="submitAllPendingScores"
+            :disabled="!hasPendingOrganizerScores"
+          >
+            ✔ Validate Scores
+          </button>
         </div>
       </div>
 
@@ -683,6 +700,8 @@ const forceResetLiveState = async () => {
   receivedScores.value = {};
   finalScore.value = null;
   organizerScores.value = {};
+  judgeScoreErrors.value = {};
+  lastSubmittedScores.value = {};
   saveState();
   await nextTick();
 };
@@ -775,6 +794,8 @@ const receivedScores = ref({});
 const finalScore = ref(null);
 
 const organizerScores = ref({});
+const judgeScoreErrors = ref({});
+const lastSubmittedScores = ref({});
 let socket = null;
 
 const isEditModalOpen = ref(false);
@@ -820,6 +841,28 @@ const selectedManageCompetitions = computed(() =>
 const selectedActiveIds = computed(() =>
   selectedManageCompetitions.value.filter(c => !c.is_archived).map(c => c.id)
 );
+
+const hasInvalidOrganizerScore = computed(() =>
+  Object.values(judgeScoreErrors.value).some(Boolean)
+);
+
+const hasPendingOrganizerScores = computed(() => {
+  for (let i = 1; i <= judgeCount.value; i++) {
+    const rawVal = organizerScores.value[i];
+    if (rawVal === undefined || rawVal === null || rawVal === '') continue;
+    const numericVal = Number(rawVal);
+    if (
+      !Number.isNaN(numericVal) &&
+      numericVal >= 0 &&
+      numericVal <= 100 &&
+      lastSubmittedScores.value[i] !== numericVal &&
+      receivedScores.value[i] !== numericVal
+    ) {
+      return true;
+    }
+  }
+  return false;
+});
 
 const selectedArchivedIds = computed(() =>
   selectedManageCompetitions.value.filter(c => c.is_archived).map(c => c.id)
@@ -1432,14 +1475,18 @@ const startLiveEvent = async () => {
       else if (payload.type === 'new_run') {
         if (payload.previous_scores) {
           receivedScores.value = { ...payload.previous_scores };
+          lastSubmittedScores.value = { ...payload.previous_scores };
         } else {
           receivedScores.value = {};
+          lastSubmittedScores.value = {};
         }
+        judgeScoreErrors.value = {};
       } else if (payload.type === 'voting_opened') {
         isVotingOpen.value = true;
         saveState();
       } else if (payload.type === 'score_received') {
         receivedScores.value[payload.judge_id] = payload.score;
+        lastSubmittedScores.value[payload.judge_id] = payload.score;
       } else if (payload.type === 'run_completed') {
         if (payload.is_cancelled) {
           await forceResetLiveState();
@@ -1545,31 +1592,77 @@ const triggerPodium = async () => {
   } catch (error) { console.error("Error fetching global ranking:", error); }
 };
 
-const submitIndividualScore = (judgeId) => {
-  if (!socket || socket.readyState !== WebSocket.OPEN || !isLive.value) return;
+const clearScoreError = (judgeId) => {
+  if (judgeScoreErrors.value[judgeId]) {
+    delete judgeScoreErrors.value[judgeId];
+  }
+};
 
-  const scoreToSubmit = organizerScores.value[judgeId];
-
-  if (scoreToSubmit === undefined || scoreToSubmit === null || scoreToSubmit < 0 || scoreToSubmit > 100) {
-    alert(`Please enter a valid score (0-100) for Judge ${judgeId}.`);
+const submitIndividualScore = (
+  judgeId,
+  { focusNext = false, showAlert = false } = {}
+) => {
+  if (!socket || socket.readyState !== WebSocket.OPEN || !isLive.value || !isVotingOpen.value) {
     return;
   }
 
-  socket.send(JSON.stringify({
-    action: 'submit_score',
-    judge_id: judgeId,
-    score: scoreToSubmit
-  }));
+  const rawVal = organizerScores.value[judgeId];
+  if (rawVal === undefined || rawVal === null || rawVal === '') {
+    clearScoreError(judgeId);
+    if (showAlert) {
+      alert(`Please enter a valid score (0-100) for Judge ${judgeId}.`);
+    }
+    return;
+  }
 
-  const nextJudgeId = judgeId + 1;
-  if (nextJudgeId <= judgeCount.value) {
+  const scoreToSubmit = Number(rawVal);
+  if (Number.isNaN(scoreToSubmit) || scoreToSubmit < 0 || scoreToSubmit > 100) {
+    judgeScoreErrors.value[judgeId] = true;
+    if (showAlert) {
+      alert(`Please enter a valid score (0-100) for Judge ${judgeId}.`);
+    }
+    return;
+  }
+
+  clearScoreError(judgeId);
+
+  if (
+    lastSubmittedScores.value[judgeId] !== scoreToSubmit &&
+    receivedScores.value[judgeId] !== scoreToSubmit
+  ) {
+    lastSubmittedScores.value[judgeId] = scoreToSubmit;
+    socket.send(JSON.stringify({
+      action: 'submit_score',
+      judge_id: judgeId,
+      score: scoreToSubmit
+    }));
+  }
+
+  if (focusNext) {
     nextTick(() => {
-      const nextInput = document.getElementById(`judge-input-${nextJudgeId}`);
-      if (nextInput) {
-        nextInput.focus();
-        nextInput.select();
+      const nextJudgeId = judgeId + 1;
+      if (nextJudgeId <= judgeCount.value) {
+        const nextInput = document.getElementById(`judge-input-${nextJudgeId}`);
+        if (nextInput) {
+          nextInput.focus();
+          nextInput.select();
+        }
+      } else {
+        const currentInput = document.getElementById(`judge-input-${judgeId}`);
+        if (currentInput) {
+          currentInput.blur();
+        }
       }
     });
+  }
+};
+
+const submitAllPendingScores = () => {
+  for (let i = 1; i <= judgeCount.value; i++) {
+    const rawVal = organizerScores.value[i];
+    if (rawVal !== undefined && rawVal !== null && rawVal !== '') {
+      submitIndividualScore(i, { focusNext: false, showAlert: false });
+    }
   }
 };
 
@@ -1806,6 +1899,11 @@ input, select { padding: 10px; font-size: 1rem; border: 1px solid #ccc; border-r
 .judge-indicator.voted { background-color: #4caf50; border-color: #388e3c; }
 .judge-indicator.voted .judge-header { color: #fff; background-color: rgba(0,0,0,0.1); }
 .judge-indicator.voted .judge-score-input { background-color: #e8f5e9; color: #2e7d32; }
+.judge-indicator.invalid-score { background-color: #d32f2f; border-color: #b71c1c; }
+.judge-indicator.invalid-score .judge-header { color: #fff; background-color: rgba(0,0,0,0.12); }
+.judge-indicator.invalid-score .judge-score-input { background-color: #ffebee; color: #b71c1c; }
+.validate-scores-row { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 15px; flex-wrap: wrap; }
+.score-error-text { color: #d32f2f; font-weight: bold; font-size: 0.9rem; margin-right: auto; }
 
 .leaderboard-table { width: 100%; min-width: 400px; border-collapse: collapse; margin-top: 15px; }
 .leaderboard-table th, .leaderboard-table td { padding: 15px; text-align: left; border-bottom: 1px solid #ccc; }
@@ -1902,6 +2000,9 @@ input, select { padding: 10px; font-size: 1rem; border: 1px solid #ccc; border-r
 .dark-theme .judge-score-input:focus { background-color: #1a237e; }
 .dark-theme .judge-indicator.voted { background-color: #388e3c; border-color: #2e7d32; }
 .dark-theme .judge-indicator.voted .judge-score-input { background-color: #1b5e20; color: #a5d6a7; }
+.dark-theme .judge-indicator.invalid-score { background-color: #c62828; border-color: #e53935; }
+.dark-theme .judge-indicator.invalid-score .judge-score-input { background-color: #4a1c1c; color: #ffcdd2; }
+.dark-theme .score-error-text { color: #ff8a80; }
 
 .dark-theme label, .dark-theme p { color: #e0e0e0; }
 .dark-theme .success-message { color: #81c784; }
