@@ -30,8 +30,13 @@ A real-time, local-network web application designed to manage skateboarding comp
 * **Multi-Tab Excel Export**: Generate an official `.xlsx` results file with one click (one tab per category and phase).
 * **Full Traceability**: Exports list the actual rank, individual Run scores (1, 2, and 3), highlight **DNS** skaters in red, and explicitly state if a skater qualified for the next phase.
 
-### 5. 🔄 Event Switching & Data Isolation
+### 5. 🔄 Event Switching, Archiving & Cleanup
 * **New / Switch Event**: Safely close the active competition to create a new one or load a previous archive. Creating or closing an event automatically refreshes the existing competitions selector, purges the organizer's local session cache (and recovers cleanly from stale browser state after a database reset), and broadcasts a wipe signal to connected screens. The SQLite database path is anchored to `backend/skate_contest.db` regardless of the working directory.
+* **Manage Competitions (`🗂️ Manage Competitions`)**: Keep the **Load Existing Competition** dropdown uncluttered by displaying only active (non-archived) events, while managing saved competitions from a dedicated modal featuring:
+  * **Tabs & Quick Search**: Filter between **Active**, **Archived**, and **All** competitions, search instantly by name or date (e.g., `test`), and inspect **Skaters** and **Categories** counts at a glance.
+  * **Archive / Unarchive**: Hide official or past events from the main selector without losing any data, individually or in bulk.
+  * **Selective Cleanup & Archive Protection**: Permanently delete selected active competitions with explicit confirmation; archived competitions are protected and must be unarchived first before deletion.
+  * **Full DB & Disk Cleanup**: Deleting competitions cascades cleanly through SQLite (`categories`, `competitors`, `pools`, `runs`, `scores`) and removes associated logos, Excel exports, and generated PDF files.
 
 ---
 
@@ -139,7 +144,7 @@ This automated script performs a complete, safe CI/CD sequence:
 1. Pulls the latest code from the Git repository.
 2. Builds the updated Vue.js frontend interface.
 3. Installs any new Python backend dependencies.
-4. Protects your Data: It compares the new database schema with your existing skate_contest.db. If structural changes are detected, it automatically renames and backs up your old database (e.g., skate_contest_v1.0.0.db) before applying the new blank schema, ensuring you never lose past event records!
+4. Protects your Data: It compares the logical database schema (`PRAGMA table_info`) with your existing `skate_contest.db`. When structural changes are detected, it creates a non-colliding safety backup copy (e.g., `skate_contest_v1.3.1.db`), applies additive column migrations in-place to preserve all existing competitions, and only resets the database if an incompatible schema change occurs!
 
 ## 🏁 Running the Application
 
@@ -187,11 +192,15 @@ Once the server is running, access the interfaces via any web browser on the sam
 ### End of Contest
 Click the 🏆 SHOW PODIUM (END CONTEST) button in the Control Room to switch the public Score Board to a celebratory fullscreen display of the Top 3 skaters.
 
+### Archiving & Cleaning Up Competitions
+From the main setup screen (before loading an event), click **🗂️ Manage Competitions** to filter by status or keyword, archive past official contests to keep them protected and out of the main dropdown, or select and permanently delete old test competitions (including their skaters, scores, logos, and exported files).
+
 ## 🧪 Running Tests
 
-The backend includes a self-contained `unittest` suite (32 tests) and an end-to-end integration test script, covering:
+The backend includes a self-contained `unittest` suite (37 tests) and an end-to-end integration test script, covering:
 * Score calculation rules (3-judge average, 5-judge drop high/low, validation errors)
-* SQLite schema initialization, unique constraints, and cascade deletes
+* SQLite schema initialization, idempotent additive migrations, unique constraints, and cascade deletes
+* Competition listing with counts, archiving/unarchiving, archive deletion protection, and batch cleanup (DB + generated files)
 * HelloAsso 2-column & legacy 1-column Excel import, gender separation, payer exclusion, cancelled row filtering, and emoji sanitization
 * Pool assignment, auto-qualification heat balancing, phase rankings, next-phase cut/reverse order, global ranking, and score overrides
 * Multi-mode Excel exports, Unicode/fallback PDF generation, and FastAPI endpoint handlers
@@ -219,7 +228,7 @@ $env:PYTHONPATH = "backend"; python backend/test_backend.py
 │   ├── competition_manager.py   # Complex SQL queries, ranking math, Excel/PDF engine
 │   ├── score_calculator.py      # Judge score averaging (3 or 5 judges)
 │   ├── test_backend.py          # End-to-end backend integration test script
-│   ├── tests/                   # Backend unittest suite (32 unit tests)
+│   ├── tests/                   # Backend unittest suite (37 unit tests)
 │   ├── skate_contest.db         # Auto-generated relational SQLite database
 │   ├── uploads/                 # Secure directory for Event Logos
 │   └── static/                  # Production folder serving the compiled Frontend
