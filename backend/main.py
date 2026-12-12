@@ -33,9 +33,12 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from db_manager import setup_database, get_connection
+from db_manager import initialize_database, get_connection
 from competition_manager import (
     create_competition,
+    list_competitions,
+    set_competitions_archived,
+    delete_competitions,
     register_competitor_manually,
     import_competitors_from_excel,
     create_pool,
@@ -103,7 +106,7 @@ def setup_windows_firewall():
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
     logger.info("Starting up server, initializing database schema...")
-    setup_database()
+    initialize_database()
     setup_windows_firewall()
     yield
     logger.info("Shutting down server...")
@@ -173,6 +176,15 @@ class ReorderPoolRequest(BaseModel):
     competitor_ids: List[int]
 
 
+class CompetitionArchiveRequest(BaseModel):
+    competition_ids: List[int]
+    archived: bool
+
+
+class CompetitionDeleteRequest(BaseModel):
+    competition_ids: List[int]
+
+
 @app.post("/competitions/")
 def create_new_competition(
         competition_data: CompetitionCreate,
@@ -192,15 +204,56 @@ def create_new_competition(
 
 @app.get("/competitions/")
 def get_all_competitions(
+        include_archived: bool = False,
         db_conn: sqlite3.Connection = Depends(get_db_connection)
 ) -> List[Dict[str, Any]]:
     try:
-        cursor = db_conn.cursor()
-        cursor.execute("SELECT id, name, event_date FROM competition ORDER BY id DESC")
-        rows = cursor.fetchall()
-        return [{"id": row[0], "name": row[1], "event_date": row[2]} for row in rows]
-    except Exception as error:
+        return list_competitions(db_conn, include_archived=include_archived)
+    except sqlite3.Error as error:
         logger.error(f"Error fetching competitions: {error}")
+        raise HTTPException(status_code=500, detail="Database error")
+
+
+@app.post("/competitions/archive/")
+def archive_competitions_endpoint(
+        request_data: CompetitionArchiveRequest,
+        db_conn: sqlite3.Connection = Depends(get_db_connection)
+) -> Dict[str, Any]:
+    try:
+        updated_count = set_competitions_archived(
+            db_conn,
+            request_data.competition_ids,
+            request_data.archived,
+        )
+        return {
+            "updated_count": updated_count,
+            "archived": request_data.archived,
+        }
+    except sqlite3.Error as error:
+        logger.error(f"Error updating competition archive state: {error}")
+        raise HTTPException(status_code=500, detail="Database error")
+
+
+@app.post("/competitions/delete/")
+def delete_competitions_endpoint(
+        request_data: CompetitionDeleteRequest,
+        db_conn: sqlite3.Connection = Depends(get_db_connection)
+) -> Dict[str, Any]:
+    try:
+        result = delete_competitions(
+            db_conn,
+            request_data.competition_ids,
+            LOGOS_DIR,
+            BASE_DIR,
+        )
+        return {
+            "deleted_ids": result.deleted_ids,
+            "deleted_count": len(result.deleted_ids),
+            "skipped_archived_ids": result.skipped_archived_ids,
+            "removed_files": result.removed_files,
+        }
+    except sqlite3.Error as error:
+        logger.error(f"Error deleting competitions: {error}")
         raise HTTPException(status_code=500, detail="Database error")
 
 
