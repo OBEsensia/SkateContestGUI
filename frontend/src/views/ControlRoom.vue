@@ -31,13 +31,30 @@
       <div v-if="!competitionId" class="setup-options">
         <div class="form-group load-box" v-if="existingCompetitions.length > 0">
           <h3>Load Existing Competition</h3>
-          <select v-model="selectedCompetitionId">
+          <select v-model="selectedCompetitionId" v-if="activeCompetitions.length > 0">
             <option disabled value="">-- Select an event --</option>
-            <option v-for="comp in existingCompetitions" :key="comp.id" :value="comp.id">
+            <option v-for="comp in activeCompetitions" :key="comp.id" :value="comp.id">
               {{ comp.event_date }} - {{ comp.name }}
             </option>
           </select>
-          <button class="btn primary" @click="loadCompetition">Load</button>
+          <p v-else class="info-message" style="margin: 0;">
+            All saved competitions are archived.
+          </p>
+          <div class="load-actions-row">
+            <button
+              class="btn primary"
+              @click="loadCompetition"
+              :disabled="!selectedCompetitionId"
+            >
+              Load
+            </button>
+            <button class="btn theme" @click="openManageModal">
+              🗂️ Manage Competitions
+              <span v-if="archivedCompetitionsCount > 0" class="archived-count-pill">
+                {{ archivedCompetitionsCount }} archived
+              </span>
+            </button>
+          </div>
         </div>
 
         <hr v-if="existingCompetitions.length > 0" />
@@ -462,6 +479,146 @@
       </div>
     </div>
 
+    <!-- MANAGE COMPETITIONS MODAL -->
+    <div class="modal-overlay" v-if="isManageModalOpen" @click.self="isManageModalOpen = false">
+      <div class="modal-content modal-wide">
+        <h3 class="modal-title">🗂️ Manage Competitions</h3>
+        <p class="modal-subtitle">
+          Archive competitions to hide them safely from the selector, or delete unwanted test events permanently.
+        </p>
+
+        <div class="manage-toolbar">
+          <div class="manage-tabs">
+            <button
+              class="tab-btn"
+              :class="{ active: manageFilter === 'active' }"
+              @click="manageFilter = 'active'"
+            >
+              Active ({{ activeCompetitions.length }})
+            </button>
+            <button
+              class="tab-btn"
+              :class="{ active: manageFilter === 'archived' }"
+              @click="manageFilter = 'archived'"
+            >
+              Archived ({{ archivedCompetitionsCount }})
+            </button>
+            <button
+              class="tab-btn"
+              :class="{ active: manageFilter === 'all' }"
+              @click="manageFilter = 'all'"
+            >
+              All ({{ existingCompetitions.length }})
+            </button>
+          </div>
+          <input
+            v-model="manageSearch"
+            type="text"
+            class="manage-search-input"
+            placeholder="Filter by name or date (e.g. test)..."
+          />
+        </div>
+
+        <div class="manage-bulk-bar">
+          <button
+            class="btn small theme"
+            @click="archiveSelectedCompetitions(true)"
+            :disabled="selectedActiveIds.length === 0"
+          >
+            📦 Archive ({{ selectedActiveIds.length }})
+          </button>
+          <button
+            class="btn small primary"
+            @click="archiveSelectedCompetitions(false)"
+            :disabled="selectedArchivedIds.length === 0"
+          >
+            📤 Unarchive ({{ selectedArchivedIds.length }})
+          </button>
+          <button
+            class="btn small danger"
+            @click="deleteSelectedCompetitions"
+            :disabled="selectedActiveIds.length === 0"
+          >
+            🗑️ Delete ({{ selectedActiveIds.length }})
+          </button>
+          <span v-if="selectedArchivedIds.length > 0" class="protected-note">
+            Archived competitions are protected from deletion — unarchive them first.
+          </span>
+        </div>
+
+        <div v-if="manageStatusMessage" class="manage-status-banner">
+          {{ manageStatusMessage }}
+        </div>
+
+        <div class="manage-table-container">
+          <table class="manage-table">
+            <thead>
+              <tr>
+                <th class="col-check">
+                  <input
+                    type="checkbox"
+                    :checked="allFilteredSelected"
+                    :disabled="filteredManageCompetitions.length === 0"
+                    @change="toggleSelectAllFiltered"
+                    title="Select all visible competitions"
+                  />
+                </th>
+                <th>Date</th>
+                <th>Name</th>
+                <th class="col-num">Skaters</th>
+                <th class="col-num">Categories</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="comp in filteredManageCompetitions" :key="comp.id">
+                <td class="col-check">
+                  <input
+                    type="checkbox"
+                    :value="comp.id"
+                    v-model="selectedManageIds"
+                  />
+                </td>
+                <td class="col-date">{{ comp.event_date }}</td>
+                <td class="col-name">{{ comp.name }}</td>
+                <td class="col-num">{{ comp.skater_count ?? 0 }}</td>
+                <td class="col-num">{{ comp.category_count ?? 0 }}</td>
+                <td>
+                  <span class="status-pill" :class="comp.is_archived ? 'archived' : 'active'">
+                    {{ comp.is_archived ? 'Archived' : 'Active' }}
+                  </span>
+                </td>
+                <td class="col-actions">
+                  <button
+                    class="btn small primary"
+                    @click="openCompetitionFromModal(comp)"
+                    title="Open competition"
+                  >
+                    Open
+                  </button>
+                  <button
+                    class="btn small theme"
+                    @click="archiveSelectedCompetitions(!comp.is_archived, [comp.id])"
+                    :title="comp.is_archived ? 'Unarchive' : 'Archive'"
+                  >
+                    {{ comp.is_archived ? '📤' : '📦' }}
+                  </button>
+                </td>
+              </tr>
+              <tr v-if="filteredManageCompetitions.length === 0">
+                <td colspan="7" class="empty-state">No competitions match this filter.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="modal-actions" style="margin-top: 20px; display: flex; justify-content: flex-end;">
+          <button class="btn" @click="isManageModalOpen = false">Close</button>
+        </div>
+      </div>
+    </div>
+
   </div>
 </template>
 
@@ -588,6 +745,11 @@ const closeCompetition = async () => {
 
 const existingCompetitions = ref([]);
 const selectedCompetitionId = ref('');
+const isManageModalOpen = ref(false);
+const manageFilter = ref('active');
+const manageSearch = ref('');
+const selectedManageIds = ref([]);
+const manageStatusMessage = ref('');
 const eventDate = ref('');
 const uploadMessage = ref('');
 const newSkaterFirstName = ref('');
@@ -622,6 +784,46 @@ const editRunNumber = ref(null);
 const editScores = ref({});
 
 const defaultManualCategories = ['U12 Boy', 'U12 Girl', 'U15 Boy', 'U15 Girl', 'Open Boy', 'Open Girl'];
+
+const activeCompetitions = computed(() =>
+  existingCompetitions.value.filter(c => !c.is_archived)
+);
+
+const archivedCompetitionsCount = computed(() =>
+  existingCompetitions.value.filter(c => c.is_archived).length
+);
+
+const filteredManageCompetitions = computed(() => {
+  const query = manageSearch.value.trim().toLowerCase();
+  return existingCompetitions.value.filter(comp => {
+    if (manageFilter.value === 'active' && comp.is_archived) return false;
+    if (manageFilter.value === 'archived' && !comp.is_archived) return false;
+    if (!query) return true;
+    return (
+      (comp.name || '').toLowerCase().includes(query) ||
+      (comp.event_date || '').toLowerCase().includes(query)
+    );
+  });
+});
+
+const allFilteredSelected = computed(() => {
+  if (filteredManageCompetitions.value.length === 0) return false;
+  return filteredManageCompetitions.value.every(c =>
+    selectedManageIds.value.includes(c.id)
+  );
+});
+
+const selectedManageCompetitions = computed(() =>
+  existingCompetitions.value.filter(c => selectedManageIds.value.includes(c.id))
+);
+
+const selectedActiveIds = computed(() =>
+  selectedManageCompetitions.value.filter(c => !c.is_archived).map(c => c.id)
+);
+
+const selectedArchivedIds = computed(() =>
+  selectedManageCompetitions.value.filter(c => c.is_archived).map(c => c.id)
+);
 
 const manualCategoryOptions = computed(() => {
   if (categories.value.length > 0) {
@@ -823,13 +1025,120 @@ const refreshLiveLeaderboard = async () => {
 
 const fetchExistingCompetitions = async () => {
   try {
-    const response = await fetch('/competitions/');
+    const response = await fetch('/competitions/?include_archived=true');
     if (response.ok) {
       existingCompetitions.value = await response.json();
       return true;
     }
   } catch (error) { console.error(error); }
   return false;
+};
+
+const openManageModal = async () => {
+  selectedManageIds.value = [];
+  manageStatusMessage.value = '';
+  await fetchExistingCompetitions();
+  isManageModalOpen.value = true;
+};
+
+const toggleSelectAllFiltered = () => {
+  const visibleIds = filteredManageCompetitions.value.map(c => c.id);
+  if (allFilteredSelected.value) {
+    selectedManageIds.value = selectedManageIds.value.filter(
+      id => !visibleIds.includes(id)
+    );
+  } else {
+    const merged = new Set([...selectedManageIds.value, ...visibleIds]);
+    selectedManageIds.value = Array.from(merged);
+  }
+};
+
+const archiveSelectedCompetitions = async (archived, idsOverride = null) => {
+  const targetIds = idsOverride
+    ? idsOverride
+    : (archived ? selectedActiveIds.value : selectedArchivedIds.value);
+  if (targetIds.length === 0) return;
+
+  try {
+    const response = await fetch('/competitions/archive/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ competition_ids: targetIds, archived })
+    });
+    if (response.ok) {
+      const data = await response.json();
+      await fetchExistingCompetitions();
+      selectedManageIds.value = selectedManageIds.value.filter(
+        id => !targetIds.includes(id)
+      );
+      if (archived && targetIds.includes(selectedCompetitionId.value)) {
+        selectedCompetitionId.value = '';
+      }
+      manageStatusMessage.value = archived
+        ? `Archived ${data.updated_count} competition(s).`
+        : `Unarchived ${data.updated_count} competition(s).`;
+    } else {
+      manageStatusMessage.value = `Error updating archive status: ${response.statusText}`;
+    }
+  } catch (error) {
+    console.error(error);
+    manageStatusMessage.value = `Network error: ${error.message}`;
+  }
+};
+
+const deleteSelectedCompetitions = async () => {
+  const targetIds = selectedActiveIds.value;
+  if (targetIds.length === 0) return;
+
+  const targetNames = selectedManageCompetitions.value
+    .filter(c => !c.is_archived)
+    .map(c => `• ${c.event_date} - ${c.name}`)
+    .join('\n');
+
+  const confirmed = confirm(
+    `PERMANENT DELETION\n\n` +
+    `Delete ${targetIds.length} competition(s) and ALL associated skaters, heats, scores, logos and exported PDF/Excel files?\n\n` +
+    `${targetNames}\n\n` +
+    `This action cannot be undone.`
+  );
+  if (!confirmed) return;
+
+  try {
+    const response = await fetch('/competitions/delete/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ competition_ids: targetIds })
+    });
+    if (response.ok) {
+      const data = await response.json();
+      await fetchExistingCompetitions();
+      selectedManageIds.value = selectedManageIds.value.filter(
+        id => !targetIds.includes(id)
+      );
+      if (targetIds.includes(selectedCompetitionId.value)) {
+        selectedCompetitionId.value = '';
+      }
+      const parts = [`Deleted ${data.deleted_count} competition(s)`];
+      if (data.removed_files) {
+        parts.push(`${data.removed_files} file(s) removed`);
+      }
+      if (data.skipped_archived_ids && data.skipped_archived_ids.length > 0) {
+        parts.push(`${data.skipped_archived_ids.length} archived skipped`);
+      }
+      manageStatusMessage.value = parts.join(' • ');
+    } else {
+      manageStatusMessage.value = `Error deleting competitions: ${response.statusText}`;
+    }
+  } catch (error) {
+    console.error(error);
+    manageStatusMessage.value = `Network error: ${error.message}`;
+  }
+};
+
+const openCompetitionFromModal = async (comp) => {
+  selectedCompetitionId.value = comp.id;
+  isManageModalOpen.value = false;
+  await loadCompetition();
 };
 
 onMounted(async () => {
@@ -1508,6 +1817,28 @@ input, select { padding: 10px; font-size: 1rem; border: 1px solid #ccc; border-r
 
 .modal-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.7); display: flex; align-items: center; justify-content: center; z-index: 1000; }
 .modal-content { background: #fff; padding: 30px; border-radius: 8px; width: 400px; max-width: 90vw; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
+.modal-content.modal-wide { width: 820px; max-width: 95vw; max-height: 90vh; display: flex; flex-direction: column; }
+.load-actions-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.archived-count-pill { background: #ff9800; color: #fff; font-size: 0.75rem; padding: 2px 8px; border-radius: 12px; margin-left: 6px; }
+.manage-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.manage-tabs { display: flex; gap: 6px; }
+.tab-btn { padding: 7px 14px; border: 1px solid #ccc; background: #f5f5f5; color: #333; border-radius: 20px; cursor: pointer; font-weight: bold; font-size: 0.85rem; }
+.tab-btn.active { background: #1976d2; color: #fff; border-color: #1976d2; }
+.manage-search-input { flex: 1; min-width: 200px; padding: 8px 12px; font-size: 0.9rem; }
+.manage-bulk-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 10px; background: #f5f5f5; border-radius: 6px; margin-bottom: 10px; }
+.protected-note { font-size: 0.8rem; color: #e65100; font-style: italic; margin-left: auto; }
+.manage-status-banner { padding: 8px 12px; border-radius: 6px; background: #e3f2fd; color: #0d47a1; font-weight: bold; font-size: 0.9rem; margin-bottom: 10px; }
+.manage-table-container { overflow-y: auto; max-height: 360px; border: 1px solid #ddd; border-radius: 6px; }
+.manage-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.manage-table th, .manage-table td { padding: 10px; border-bottom: 1px solid #eee; text-align: left; }
+.manage-table th { position: sticky; top: 0; background: #fafafa; z-index: 1; font-size: 0.8rem; text-transform: uppercase; color: #555; }
+.manage-table .col-check { width: 36px; text-align: center; }
+.manage-table .col-num { text-align: center; width: 90px; }
+.manage-table .col-date { white-space: nowrap; }
+.manage-table .col-actions { display: flex; gap: 6px; white-space: nowrap; }
+.status-pill { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 0.75rem; font-weight: bold; }
+.status-pill.active { background: #e8f5e9; color: #2e7d32; }
+.status-pill.archived { background: #fff3e0; color: #e65100; }
 .modal-title { margin-top: 0; color: #1976d2; margin-bottom: 5px; }
 .modal-subtitle { color: #666; font-style: italic; margin-bottom: 20px; }
 .edit-judge-row { flex-direction: row !important; justify-content: space-between; align-items: center; border-bottom: 1px solid #eee; padding-bottom: 10px; margin-bottom: 10px; }
@@ -1579,6 +1910,16 @@ input, select { padding: 10px; font-size: 1rem; border: 1px solid #ccc; border-r
 .dark-theme .leaderboard-table th { color: #aaa; }
 .dark-theme .leaderboard-table td { border-bottom-color: #333; }
 .dark-theme .modal-content { background: #1e1e1e; border: 1px solid #444; }
+.dark-theme .tab-btn { background: #2c2c2c; color: #e0e0e0; border-color: #555; }
+.dark-theme .tab-btn.active { background: #1976d2; border-color: #1976d2; color: #fff; }
+.dark-theme .manage-bulk-bar { background: #252525; }
+.dark-theme .protected-note { color: #ffb74d; }
+.dark-theme .manage-status-banner { background: #1a237e; color: #bbdefb; }
+.dark-theme .manage-table-container { border-color: #444; }
+.dark-theme .manage-table th { background: #252525; color: #ccc; }
+.dark-theme .manage-table td { border-bottom-color: #333; color: #e0e0e0; }
+.dark-theme .status-pill.active { background: #1b5e20; color: #a5d6a7; }
+.dark-theme .status-pill.archived { background: #4e342e; color: #ffcc80; }
 .dark-theme .edit-judge-row { border-bottom-color: #333; }
 .dark-theme .export-mode-select {
   background-color: #333;
