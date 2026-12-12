@@ -182,6 +182,25 @@ class TestDbManager(unittest.TestCase):
                 (run_id, 1, 82.0),
             )
 
+    def test_apply_migrations_preserves_existing_rows(self) -> None:
+        """Add is_archived column idempotently without losing existing data."""
+        cursor = self.conn.cursor()
+        cursor.execute(
+            "INSERT INTO competition (name, event_date) VALUES (?, ?)",
+            ("Legacy Event", "2026-08-17"),
+        )
+        self.conn.commit()
+
+        db_manager.initialize_database(self.db_path)
+        db_manager.apply_migrations(self.db_path)
+
+        cursor.execute("PRAGMA table_info(competition)")
+        columns = {row[1] for row in cursor.fetchall()}
+        self.assertIn("is_archived", columns)
+
+        cursor.execute("SELECT name, is_archived FROM competition")
+        self.assertEqual(cursor.fetchall(), [("Legacy Event", 0)])
+
 
 if __name__ == "__main__":
     unittest.main()

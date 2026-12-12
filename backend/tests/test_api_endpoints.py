@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 import openpyxl
 
 from competition_manager import PoolCreateData, assign_competitor_to_pool, create_pool
-from db_manager import get_connection, setup_database
+from db_manager import get_connection, initialize_database
 import main
 
 
@@ -22,7 +22,7 @@ class TestApiEndpoints(unittest.TestCase):
         self.db_path = os.path.join(self.temp_dir.name, "api_test.db")
         self.logo_dir = os.path.join(self.temp_dir.name, "logos")
         os.makedirs(self.logo_dir, exist_ok=True)
-        setup_database(self.db_path)
+        initialize_database(self.db_path)
         self.conn = get_connection(self.db_path)
 
     def tearDown(self) -> None:
@@ -222,6 +222,62 @@ class TestApiEndpoints(unittest.TestCase):
             main._sanitize_filename_part("Semi-Final \U0001f6f9"),
             "Semi-Final",
         )
+
+    def test_archive_filter_and_delete_competitions_endpoints(self) -> None:
+        """Verify include_archived filtering, archive toggle, and deletion."""
+        c1 = main.create_new_competition(
+            main.CompetitionCreate(name="Active Test", event_date="2026-12-01"),
+            db_conn=self.conn,
+        )["competition_id"]
+        c2 = main.create_new_competition(
+            main.CompetitionCreate(name="Keep Me", event_date="2026-12-02"),
+            db_conn=self.conn,
+        )["competition_id"]
+
+        logo_c1 = os.path.join(self.logo_dir, f"comp_{c1}_logo.png")
+        pdf_c1 = os.path.join(self.temp_dir.name, f"ranking_{c1}_1_Final.pdf")
+        logo_c2 = os.path.join(self.logo_dir, f"comp_{c2}_logo.png")
+        for path in (logo_c1, pdf_c1, logo_c2):
+            with open(path, "wb") as handle:
+                handle.write(b"data")
+
+        arch_res = main.archive_competitions_endpoint(
+            main.CompetitionArchiveRequest(competition_ids=[c2], archived=True),
+            db_conn=self.conn,
+        )
+        self.assertEqual(arch_res, {"updated_count": 1, "archived": True})
+
+        active_only = main.get_all_competitions(
+            include_archived=False, db_conn=self.conn
+        )
+        self.assertEqual([c["id"] for c in active_only], [c1])
+
+        all_comps = main.get_all_competitions(
+            include_archived=True, db_conn=self.conn
+        )
+        self.assertEqual([c["id"] for c in all_comps], [c2, c1])
+
+        with (
+            patch.object(main, "BASE_DIR", self.temp_dir.name),
+            patch.object(main, "LOGOS_DIR", self.logo_dir),
+        ):
+            del_res = main.delete_competitions_endpoint(
+                main.CompetitionDeleteRequest(competition_ids=[c1, c2]),
+                db_conn=self.conn,
+            )
+
+        self.assertEqual(
+            del_res,
+            {
+                "deleted_ids": [c1],
+                "deleted_count": 1,
+                "skipped_archived_ids": [c2],
+                "removed_files": 2,
+            },
+        )
+        self.assertFalse(os.path.exists(logo_c1))
+        self.assertFalse(os.path.exists(pdf_c1))
+        self.assertTrue(os.path.exists(logo_c2))
 
 
 if __name__ == "__main__":
