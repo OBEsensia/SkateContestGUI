@@ -1,6 +1,7 @@
 import logging
 import os
 import sqlite3
+from typing import Tuple
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -8,6 +9,13 @@ logger = logging.getLogger(__name__)
 
 BACKEND_DIR: str = os.path.dirname(os.path.abspath(__file__))
 DB_NAME: str = os.path.join(BACKEND_DIR, "skate_contest.db")
+
+# Additive column migrations applied on top of the base schema.
+# Each entry is (table, column, column definition). Keep this list as the
+# single source of truth for schema evolutions that must preserve data.
+COLUMN_MIGRATIONS: Tuple[Tuple[str, str, str], ...] = (
+    ("competition", "is_archived", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 def get_connection(db_path: str = DB_NAME) -> sqlite3.Connection:
@@ -28,8 +36,13 @@ def get_connection(db_path: str = DB_NAME) -> sqlite3.Connection:
 
 def setup_database(db_path: str = DB_NAME) -> None:
     """
-    Initializes the complete database schema with required tables.
+    Initializes the base database schema with required tables.
     Integrates competition, category, competitor, pool, run, and score tables.
+
+    The base CREATE TABLE statements must stay unchanged: schema evolutions
+    belong in COLUMN_MIGRATIONS so that update scripts from previous
+    versions still see an identical base schema and never reset the data.
+    Use initialize_database() to get the full, migrated schema.
     """
     connection = None
     try:
@@ -141,3 +154,37 @@ def setup_database(db_path: str = DB_NAME) -> None:
     finally:
         if connection is not None:
             connection.close()
+
+
+def apply_migrations(db_path: str = DB_NAME) -> None:
+    """
+    Apply additive, idempotent column migrations to an existing database.
+
+    Existing rows are preserved; new columns receive their default value.
+    """
+    connection = None
+    try:
+        connection = get_connection(db_path)
+        with connection:
+            cursor = connection.cursor()
+            for table, column, definition in COLUMN_MIGRATIONS:
+                cursor.execute(f"PRAGMA table_info({table})")
+                existing_columns = {row[1] for row in cursor.fetchall()}
+                if column in existing_columns:
+                    continue
+                cursor.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                )
+                logger.info(f"Migration applied: added {table}.{column}")
+    except sqlite3.Error as error:
+        logger.error(f"Failed to apply database migrations: {error}")
+        raise sqlite3.Error(f"Database migration error: {error}")
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def initialize_database(db_path: str = DB_NAME) -> None:
+    """Create the base schema if needed, then apply column migrations."""
+    setup_database(db_path)
+    apply_migrations(db_path)
