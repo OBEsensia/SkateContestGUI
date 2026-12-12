@@ -20,6 +20,7 @@ A real-time, local-network web application designed to manage skateboarding comp
 
 ### 3. Live Control & Operational Robustness (Phase 3)
 * **1-Click "Call to Screen"**: Click "Call" next to a skater in their live heat to instantly push them to the public scoreboard and notify the judges' tablets. Returning to Live Mode from the Sandbox automatically resets the system to **Run 1**.
+* **Tablet-Friendly Manual Scoring Override**: Entering judge scores directly from the Control Room automatically validates each valid score on focus change (blur), opens a decimal keypad on touch devices (`inputmode="decimal"`), highlights out-of-range values without blocking alerts, keeps `Enter` quick-advance on desktop, and provides a 1-tap **✔ Validate Scores** button to submit pending entries (especially the last judge).
 * **Silent "Quick Edit" (Admin Override)**: Notice a typo in a judge's score 10 minutes later? Click the discrete ✏️ icon in the Live Leaderboard. A modal allows you to fix individual judge scores, update the database, and seamlessly correct the public screen without interrupting the skater currently on course.
 * **Safety "Re-Call" Feature**: If an immediate mistake is made, clicking "🔄 Re-Call" resets the current run. The system retrieves the judges' previous score history for that run so they don't have to start from scratch.
 * **DNS (Did Not Start) Handling**: Disqualify a skater with 1 click. Assigns a `-1.0` score in the database, locking them at the bottom of the leaderboard and excluding them from future phases.
